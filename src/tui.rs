@@ -306,9 +306,9 @@ impl App {
   }
 
   fn rescan(&mut self, tree: &mut Tree) {
-    tree.clear(self.cur);
     self.top = true;
-    match self.scan.start(self.cur, tree.path(&self.root, self.cur)) {
+    let path = tree.path(&self.root, self.cur);
+    match self.scan.rescan(tree, self.cur, path) {
       Ok(()) => _ = self.started.get_or_insert_with(Instant::now),
       Err(e) => self.msg = warn(format!("Cannot rescan: {e}")),
     }
@@ -331,18 +331,18 @@ impl App {
     let mut tree = scan.tree();
     match res {
       Ok(()) => {
-        self.msg = faint(format!("Deleted {name}, freed {}", fmt_size(tree.nodes[id].size)));
+        // less than the entry's size when a hard link to a file in it stays elsewhere
+        let before = tree.nodes[0].size;
         tree.detach(id);
+        let freed = before.saturating_sub(tree.nodes[0].size);
+        self.msg = faint(format!("Deleted {name}, freed {}", fmt_size(freed)));
       }
       Err(e) => {
         self.msg = warn(format!("Cannot delete {name}: {e}"));
 
         // a folder may be half deleted: scan what is left
-        if is_dir {
-          tree.clear(id);
-          if scan.start(id, path).is_ok() {
-            self.started.get_or_insert_with(Instant::now);
-          }
+        if is_dir && scan.rescan(&mut tree, id, path).is_ok() {
+          self.started.get_or_insert_with(Instant::now);
         }
       }
     }
@@ -953,7 +953,10 @@ mod tests {
     let tree = a.scan.tree();
     assert_eq!(tree.nodes[0].items, 1);
     assert!(tree.nodes[0].size + 200_000 <= before);
-    assert!(a.msg.content.starts_with("Deleted junk/, freed"));
+    assert_eq!(
+      a.msg.content,
+      format!("Deleted junk/, freed {}", fmt_size(before - tree.nodes[0].size))
+    );
     fs::remove_dir_all(&dir).unwrap();
   }
 

@@ -2,7 +2,7 @@
 //! Background scan of a directory into a shared tree of allocated sizes, which the UI reads while
 //! the scan goes on.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -13,6 +13,9 @@ use std::{fs, io};
 
 /// Parent of the root and of entries cut out of the tree.
 pub const NONE: usize = usize::MAX;
+
+/// Device and inode of a file.
+type Inode = (u64, u64);
 
 pub struct Node {
   pub name: OsString,
@@ -29,11 +32,21 @@ pub struct Node {
   pub err: bool,
   /// A folder on another filesystem, not scanned.
   pub other_fs: bool,
+  /// Bumped by `Tree::clear`, so a listing of the folder started before it is dropped.
+  epoch: u32,
 }
 
 /// All nodes in one arena: ids stay valid while the UI sorts `kids` and the scan adds to them.
 pub struct Tree {
   pub nodes: Vec<Node>,
+  /// Files with more than one hard link.
+  links: HashMap<Inode, Link>,
+}
+
+/// A file with more than one hard link: its first node in the tree holds its bytes, the others 0.
+struct Link {
+  size: u64,
+  nodes: Vec<usize>,
 }
 
 impl Tree {
@@ -57,17 +70,54 @@ impl Tree {
     self.nodes[parent].kids.retain(|&x| x != id);
     self.add(parent, -(size as i64), -(items as i64 + 1));
     self.nodes[id].parent = NONE;
+    self.relink();
   }
 
-  /// Empties folder `id` before scanning it again.
-  pub fn clear(&mut self, id: usize) {
+  /// Empties folder `id` before scanning it again; a listing of it still running is dropped.
+  fn clear(&mut self, id: usize) {
     for k in std::mem::take(&mut self.nodes[id].kids) {
       let (size, items) = (self.nodes[k].size, self.nodes[k].items);
       self.nodes[k].parent = NONE;
       self.add(id, -(size as i64), -(items as i64 + 1));
     }
 
-    self.nodes[id].err = false;
+    let x = &mut self.nodes[id];
+    (x.err, x.epoch) = (false, x.epoch.wrapping_add(1));
+    self.relink();
+  }
+
+  /// The bytes new node `id` of hard-linked file `key` shows: all for its first link in the tree,
+  /// 0 for the others.
+  fn link(&mut self, key: Inode, id: usize, size: u64) -> u64 {
+    let x = self.links.entry(key).or_insert(Link { size, nodes: vec![] });
+    x.nodes.push(id);
+    if x.nodes.len() > 1 {
+      return 0;
+    }
+
+    x.size = size;
+    size
+  }
+
+  /// Gives the bytes of hard-linked files whose holding node left the tree to another of their
+  /// links still in it.
+  fn relink(&mut self) {
+    let nodes = &self.nodes;
+    let mut moved = vec![];
+    for x in self.links.values_mut() {
+      if x.nodes.first().is_none_or(|&n| attached(nodes, n)) {
+        continue;
+      }
+
+      x.nodes.retain(|&n| attached(nodes, n));
+      if let Some(&n) = x.nodes.first() {
+        moved.push((n, x.size));
+      }
+    }
+
+    for (id, size) in moved {
+      self.add(id, size as i64, 0);
+    }
   }
 
   pub fn path(&self, root: &Path, mut id: usize) -> PathBuf {
@@ -78,6 +128,17 @@ impl Tree {
     }
 
     names.iter().rev().fold(root.to_path_buf(), |path, x| path.join(x))
+  }
+}
+
+/// Whether node `id` is in the tree: no folder above it was taken out.
+fn attached(nodes: &[Node], mut id: usize) -> bool {
+  loop {
+    match id {
+      0 => return true,
+      NONE => return false,
+      _ => id = nodes[id].parent,
+    }
   }
 }
 
@@ -102,17 +163,19 @@ impl Scan {
       is_link: false,
       err: false,
       other_fs: false,
+      epoch: 0,
     };
-    let tree = Mutex::new(Tree { nodes: vec![node] });
+    let tree = Mutex::new(Tree { nodes: vec![node], links: HashMap::new() });
     let scan = Arc::new(Self { tree, pending: AtomicUsize::new(0) });
-    scan.start(0, root.to_path_buf())?;
+    scan.spawn(Arc::new(Job::new(root)?), 0, 0, root.to_path_buf());
     Ok(scan)
   }
 
-  /// Scans folder `id` at `path`, which must be empty in the tree, in the background.
-  pub fn start(self: &Arc<Self>, id: usize, path: PathBuf) -> io::Result<()> {
+  /// Empties folder `id` and scans it again at `path` in the background.
+  pub fn rescan(self: &Arc<Self>, tree: &mut Tree, id: usize, path: PathBuf) -> io::Result<()> {
+    tree.clear(id);
     let job = Arc::new(Job::new(&path)?);
-    self.spawn(job, id, path);
+    self.spawn(job, id, tree.nodes[id].epoch, path);
     Ok(())
   }
 
@@ -125,29 +188,38 @@ impl Scan {
     self.pending.load(SeqCst) > 0
   }
 
-  fn spawn(self: &Arc<Self>, job: Arc<Job>, id: usize, path: PathBuf) {
+  /// Lists folder `id` at `path` in the background, then the folders in it; the listing counts
+  /// only while the folder is still at `epoch`.
+  fn spawn(self: &Arc<Self>, job: Arc<Job>, id: usize, epoch: u32, path: PathBuf) {
     self.pending.fetch_add(1, SeqCst);
     let scan = self.clone();
-    rayon::spawn(move || scan.scan_dir(job, id, path));
+    rayon::spawn(move || scan.scan_dir(job, id, epoch, path));
   }
 
-  fn scan_dir(self: Arc<Self>, job: Arc<Job>, id: usize, path: PathBuf) {
+  fn scan_dir(self: Arc<Self>, job: Arc<Job>, id: usize, epoch: u32, path: PathBuf) {
     let listed = job.list(&path);
     let mut tree = self.tree();
     let mut dirs = vec![];
 
+    // a rescan or a delete came first
+    let stale = tree.nodes[id].epoch != epoch || !attached(&tree.nodes, id);
     match listed {
+      _ if stale => {}
       Err(_) => tree.nodes[id].err = true,
       Ok(entries) => {
-        let size: u64 = entries.iter().map(|x| x.size).sum();
-        let items = entries.len() as i64;
-        for mut x in entries {
+        let (mut size, items) = (0, entries.len() as i64);
+        for (mut x, key) in entries {
           let kid = tree.nodes.len();
           x.parent = id;
-          if x.is_dir && !x.other_fs {
-            dirs.push((kid, path.join(&x.name)));
+          if let Some(key) = key {
+            x.size = tree.link(key, kid, x.size);
           }
 
+          if x.is_dir && !x.other_fs {
+            dirs.push((kid, x.epoch, path.join(&x.name)));
+          }
+
+          size += x.size;
           tree.nodes[id].kids.push(kid);
           tree.nodes.push(x);
         }
@@ -157,8 +229,8 @@ impl Scan {
     }
 
     drop(tree);
-    for (kid, path) in dirs {
-      self.spawn(job.clone(), kid, path);
+    for (kid, epoch, path) in dirs {
+      self.spawn(job.clone(), kid, epoch, path);
     }
 
     self.pending.fetch_sub(1, SeqCst);
@@ -169,7 +241,6 @@ impl Scan {
 struct Job {
   devs: Vec<u64>,
   skip: Vec<PathBuf>,
-  seen: Mutex<HashSet<(u64, u64)>>,
 }
 
 impl Job {
@@ -188,24 +259,21 @@ impl Job {
       }
     }
 
-    Ok(Self { devs, skip, seen: Mutex::default() })
+    Ok(Self { devs, skip })
   }
 
-  /// Entries of the folder at `path` as nodes without a parent.
-  fn list(&self, path: &Path) -> io::Result<Vec<Node>> {
+  /// Entries of the folder at `path` as nodes without a parent, a hard-linked file with its inode.
+  fn list(&self, path: &Path) -> io::Result<Vec<(Node, Option<Inode>)>> {
     let entries = read_dir(path)?;
     let nodes = entries.into_iter().map(|x| {
       let other_fs = x.is_dir
         && (x.mount || !self.devs.contains(&x.dev) || self.skip.contains(&path.join(&x.name)));
 
-      // a hard-linked file takes space once
-      let first = x.is_dir
-        || x.links < 2
-        || self.seen.lock().unwrap_or_else(PoisonError::into_inner).insert((x.dev, x.ino));
-      let size = if first && !other_fs { x.size } else { 0 };
+      let size = if other_fs { 0 } else { x.size };
+      let key = (!x.is_dir && x.links > 1).then_some((x.dev, x.ino));
       let (name, is_dir, is_link) = (x.name, x.is_dir, x.is_link);
-      let (items, kids, err) = (0, vec![], false);
-      Node { name, size, items, parent: NONE, kids, is_dir, is_link, err, other_fs }
+      let (items, kids, err, epoch) = (0, vec![], false, 0);
+      (Node { name, size, items, parent: NONE, kids, is_dir, is_link, err, other_fs, epoch }, key)
     });
 
     Ok(nodes.collect())
@@ -512,8 +580,10 @@ pub(crate) mod tests {
       (tree.nodes[0].size, tree.nodes[0].items)
     };
 
-    sc.tree().clear(0);
-    sc.start(0, dir.clone()).unwrap();
+    // the listing of the first rescan ends after the second one starts
+    let first = sc.tree().nodes[0].epoch;
+    sc.rescan(&mut sc.tree(), 0, dir.clone()).unwrap();
+    sc.spawn(Arc::new(Job::new(&dir).unwrap()), 0, first, dir.clone());
     wait(&sc);
 
     let mut tree = sc.tree();
@@ -525,6 +595,43 @@ pub(crate) mod tests {
     assert_eq!(tree.nodes[0].size, size - a_size);
     assert_eq!(tree.nodes[0].items, 1);
     assert_eq!(tree.path(&dir, a), dir.join("a"));
+    fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn keeps_hard_linked_bytes_on_a_link_in_the_tree() {
+    let dir = tmp("relink");
+    fs::create_dir_all(dir.join("a")).unwrap();
+    fs::create_dir_all(dir.join("b")).unwrap();
+    fs::write(dir.join("a/one"), vec![1; 200_000]).unwrap();
+    fs::hard_link(dir.join("a/one"), dir.join("b/two")).unwrap();
+
+    let sc = scan(&dir);
+    let file = blocks(&dir.join("a/one"));
+    let size = sc.tree().nodes[0].size;
+    let id = |tree: &Tree, name: &str| {
+      tree.nodes[0].kids.iter().copied().find(|&k| tree.nodes[k].name == name).unwrap()
+    };
+
+    // the rescan of b leaves the bytes on a/one
+    for name in ["a", "b"] {
+      let mut tree = sc.tree();
+      let x = id(&tree, name);
+      sc.rescan(&mut tree, x, dir.join(name)).unwrap();
+      drop(tree);
+      wait(&sc);
+
+      let tree = sc.tree();
+      let (a, b) = (id(&tree, "a"), id(&tree, "b"));
+      assert_eq!(tree.nodes[0].size, size, "after a rescan of {name}");
+      assert_eq!(find(&tree, a, "one").size + find(&tree, b, "two").size, file);
+    }
+
+    let mut tree = sc.tree();
+    let (a, b) = (id(&tree, "a"), id(&tree, "b"));
+    tree.detach(a);
+    assert_eq!(tree.nodes[0].size, size - blocks(&dir.join("a")));
+    assert_eq!(find(&tree, b, "two").size, file);
     fs::remove_dir_all(&dir).unwrap();
   }
 
