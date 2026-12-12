@@ -91,12 +91,16 @@ impl Tree {
   fn link(&mut self, key: Inode, id: usize, size: u64) -> u64 {
     let x = self.links.entry(key).or_insert(Link { size, nodes: vec![] });
     x.nodes.push(id);
-    if x.nodes.len() > 1 {
-      return 0;
+    if x.nodes.len() == 1 {
+      x.size = size;
+      return size;
     }
 
+    // the file changed since the link that holds its bytes was listed
+    let (holder, grown) = (x.nodes[0], size as i64 - x.size as i64);
     x.size = size;
-    size
+    self.add(holder, grown, 0);
+    0
   }
 
   /// Gives the bytes of hard-linked files whose holding node left the tree to another of their
@@ -475,6 +479,7 @@ fn take<const N: usize>(buf: &[u8], at: usize) -> [u8; N] {
 
 #[cfg(test)]
 pub(crate) mod tests {
+  use std::io::Write;
   use std::os::unix::fs::PermissionsExt;
   use std::time::Duration;
 
@@ -607,30 +612,40 @@ pub(crate) mod tests {
     fs::hard_link(dir.join("a/one"), dir.join("b/two")).unwrap();
 
     let sc = scan(&dir);
-    let file = blocks(&dir.join("a/one"));
     let size = sc.tree().nodes[0].size;
     let id = |tree: &Tree, name: &str| {
       tree.nodes[0].kids.iter().copied().find(|&k| tree.nodes[k].name == name).unwrap()
     };
-
-    // the rescan of b leaves the bytes on a/one
-    for name in ["a", "b"] {
+    let rescan = |name: &str| {
       let mut tree = sc.tree();
       let x = id(&tree, name);
       sc.rescan(&mut tree, x, dir.join(name)).unwrap();
       drop(tree);
       wait(&sc);
-
+    };
+    let sizes = || {
       let tree = sc.tree();
       let (a, b) = (id(&tree, "a"), id(&tree, "b"));
-      assert_eq!(tree.nodes[0].size, size, "after a rescan of {name}");
-      assert_eq!(find(&tree, a, "one").size + find(&tree, b, "two").size, file);
+      (tree.nodes[0].size, find(&tree, a, "one").size + find(&tree, b, "two").size)
+    };
+
+    // the rescan of b leaves the bytes on a/one
+    let file = blocks(&dir.join("a/one"));
+    for name in ["a", "b"] {
+      rescan(name);
+      assert_eq!(sizes(), (size, file), "after a rescan of {name}");
     }
+
+    let mut f = fs::OpenOptions::new().append(true).open(dir.join("a/one")).unwrap();
+    f.write_all(&[1; 1_000_000]).unwrap();
+    let (grown, file) = (blocks(&dir.join("a/one")) - file, blocks(&dir.join("a/one")));
+    rescan("b");
+    assert_eq!(sizes(), (size + grown, file), "after the file grew");
 
     let mut tree = sc.tree();
     let (a, b) = (id(&tree, "a"), id(&tree, "b"));
     tree.detach(a);
-    assert_eq!(tree.nodes[0].size, size - blocks(&dir.join("a")));
+    assert_eq!(tree.nodes[0].size, size + grown - blocks(&dir.join("a")));
     assert_eq!(find(&tree, b, "two").size, file);
     fs::remove_dir_all(&dir).unwrap();
   }
