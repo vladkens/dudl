@@ -1,0 +1,76 @@
+name: main
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# PR runs cancel older ones. A main run is never cancelled mid-way (a newer push replaces only a waiting one), so a dev release is never cut off; a release commit gets its own group, so it is never replaced.
+concurrency:
+  group: ${{ github.workflow }}-${{ startsWith(github.event.head_commit.message, 'release:') && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # on both systems: macOS and Linux read folders through different code
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0, for rust-lint in make check
+      - run: rustup update --no-self-update stable && rustup default stable
+      - run: rustup toolchain install nightly --profile minimal --component rustfmt
+      - run: make check
+      - run: make test
+
+  # vladkens/actions: build makes the archives; publish ships the dev pre-release, or the release on a release: commit
+  build:
+    if: "github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' || startsWith(github.event.pull_request.title, 'release: v')"
+    runs-on: macos-latest # the macOS binary needs a Mac; the Linux ones cross-compile
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update --no-self-update stable && rustup default stable
+      # builds outside release commits as the `git describe` version, e.g. 0.9.0-12-g3672a1b
+      - uses: vladkens/actions/rust-build@v1
+        with:
+          targets: aarch64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
+          dev: true
+          crates: false
+
+  publish:
+    if: github.ref == 'refs/heads/main'
+    needs: [test, build]
+    runs-on: ubuntu-latest # never compiles
+    permissions:
+      attestations: write
+      contents: write
+      id-token: write # attestations
+    steps:
+      - uses: actions/checkout@v7
+      - id: release
+        uses: vladkens/actions/rust-publish@v1
+        with:
+          crates: false
+
+      # the formula downloads only the macOS archive; the Linux ones are skipped
+      - uses: vladkens/actions/homebrew-bump@v1
+        with:
+          tag: ${{ steps.release.outputs.tag }}
+          file: ${{ steps.release.outputs.files }}
+          tap: vladkens/homebrew-tap
+          token: ${{ secrets.HOMEBREW_REPO_TOKEN }}
