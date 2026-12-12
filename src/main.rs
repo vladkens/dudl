@@ -1,4 +1,78 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/dudl
-//! dudl (disk usage, deep look) finds what takes space and deletes it.
+//! dudl (disk usage, deep look) finds what takes space and deletes it. Parses the command line
+//! and starts the UI.
 
-fn main() {}
+mod scan;
+mod tui;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+const HELP: &str = "dudl - disk usage, deep look: find what takes space and delete it
+
+Usage: dudl [PATH]
+
+Scans PATH (the current folder by default) without leaving its filesystem
+and lists what is inside, biggest first.
+
+Keys:
+  ↑↓ j k     move              space   mark
+  → l Enter  open folder       d       delete marked or selected
+  ← h Bksp   back              s       sort by size, name, items
+  g G        first, last       r       rescan this folder
+  q          quit
+
+Options:
+  -h, --help     Print help
+  -V, --version  Print version";
+
+fn main() -> ExitCode {
+  let path = match parse_args() {
+    Ok(x) => x,
+    Err(code) => return code,
+  };
+
+  let root = match path.canonicalize() {
+    Ok(x) if x.is_dir() => x,
+    Ok(_) => return fail(&format!("{}: not a folder", path.display())),
+    Err(e) => return fail(&format!("{}: {e}", path.display())),
+  };
+
+  match tui::run(root) {
+    Ok(()) => ExitCode::SUCCESS,
+    Err(e) => fail(&e.to_string()),
+  }
+}
+
+/// The folder to scan, or the exit code once help, the version or a usage error is printed.
+fn parse_args() -> Result<PathBuf, ExitCode> {
+  let mut path = None;
+  for arg in std::env::args_os().skip(1) {
+    match arg.to_str() {
+      Some("-h" | "--help") => return Err(show(HELP)),
+      Some("-V" | "--version") => return Err(show(&format!("dudl {}", env!("CARGO_PKG_VERSION")))),
+      Some(x) if x.starts_with('-') && x.len() > 1 => {
+        return Err(usage(&format!("unknown option {x}")));
+      }
+      _ if path.is_some() => return Err(usage("give one path")),
+      _ => path = Some(PathBuf::from(&arg)),
+    }
+  }
+
+  Ok(path.unwrap_or_else(|| ".".into()))
+}
+
+fn show(text: &str) -> ExitCode {
+  println!("{text}");
+  ExitCode::SUCCESS
+}
+
+fn usage(text: &str) -> ExitCode {
+  eprintln!("dudl: {text}, see dudl --help");
+  ExitCode::from(2)
+}
+
+fn fail(text: &str) -> ExitCode {
+  eprintln!("dudl: {text}");
+  ExitCode::FAILURE
+}
