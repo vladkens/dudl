@@ -97,15 +97,33 @@ struct App {
   disk: Option<(u64, u64)>,
   /// When the running scan started.
   started: Option<Instant>,
+  /// How long the last scan took.
+  took: Option<Duration>,
 }
 
 impl App {
   fn new(root: PathBuf, scan: Arc<Scan>) -> Self {
     let disk = disk_space(&root);
-    let (marks, confirm, yes, msg, started) =
-      (HashSet::new(), None, true, Span::default(), Some(Instant::now()));
+    let (marks, confirm, yes, msg, started, took) =
+      (HashSet::new(), None, true, Span::default(), Some(Instant::now()), None);
     let (cur, sel, top, offset, page, sort) = (0, NONE, true, 0, 10, Sort::Size);
-    Self { root, scan, cur, sel, top, offset, page, sort, marks, confirm, yes, msg, disk, started }
+    Self {
+      root,
+      scan,
+      cur,
+      sel,
+      top,
+      offset,
+      page,
+      sort,
+      marks,
+      confirm,
+      yes,
+      msg,
+      disk,
+      started,
+      took,
+    }
   }
 
   /// Sorts the current folder, which the scan keeps changing, and keeps the selection in it.
@@ -291,10 +309,7 @@ impl App {
 
     let busy = scan.busy();
     if !busy && let Some(started) = self.started.take() {
-      self.disk = disk_space(&self.root);
-      if self.msg.content.is_empty() {
-        self.msg = faint(format!("Scanned in {:.1} s", started.elapsed().as_secs_f64()));
-      }
+      (self.disk, self.took) = (disk_space(&self.root), Some(started.elapsed()));
     }
 
     let area = f.area();
@@ -316,10 +331,11 @@ impl App {
         let spin = SPINNER[(t.elapsed().as_millis() / 100) as usize % SPINNER.len()];
         faint(format!("{spin} scanning {:.1} s", t.elapsed().as_secs_f64()))
       }
-      None => match self.disk {
-        Some((free, _)) => faint(format!("{} free", fmt_size(free))),
-        None => Span::default(),
-      },
+      None => {
+        let free = self.disk.map(|(free, _)| format!("{} free", fmt_size(free)));
+        let took = self.took.map(|x| format!("scan {:.1} s", x.as_secs_f64()));
+        faint(free.into_iter().chain(took).collect::<Vec<_>>().join(" · "))
+      }
     };
 
     // the status gives way to the hints, with a dash between them: `╰─ status ─ hints ─╯`
@@ -864,7 +880,7 @@ mod tests {
     assert!(shown.contains("folder/"), "{shown}");
     assert!(shown.contains("SIZE ↓     %   ITEMS NAME"), "{shown}");
     assert!(shown.contains(&format!("dudl v{} ─╮", env!("CARGO_PKG_VERSION"))), "{shown}");
-    assert!(shown.contains("╰─ Scanned in "), "{shown}");
+    assert!(shown.contains(" free · scan 0."), "{shown}");
     assert!(shown.contains("mark | delete | sort | rescan | quit ─╯"), "{shown}");
 
     // the status gives way to the hints
