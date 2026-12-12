@@ -14,11 +14,11 @@ Scans PATH (the current folder by default) without leaving its filesystem and li
 
 - `↑↓` or `j` `k` move, `g` `G` jump to the first or last entry
 - `→` `l` `Enter` open a folder, `←` `h` `Backspace` go back
-- `d` delete the selected entry after a confirmation
+- `d` delete after a confirmation, `c` copy the path, `e` show in Finder on macOS
 - `s` sort by size, name or item count, `r` rescan the folder, `q` quit
 - mouse: click a header to sort, a row to select, the selected folder to open
 
-Sizes are allocated space, as `du` counts it: a hard-linked file counts once, a symlink shows where it points and is not followed. On macOS, give the terminal Full Disk Access to read every folder.
+Sizes are allocated space, as `du` counts it: a hard-linked file counts once, a symlink shows where it points and is not followed. On Linux the path is copied through the terminal (OSC 52), over ssh too. On macOS, give the terminal Full Disk Access to read every folder.
 
 ## Build
 

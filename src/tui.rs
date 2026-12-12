@@ -3,11 +3,13 @@
 
 use std::borrow::Cow;
 use std::ffi::CString;
+use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use std::{fs, io};
+use std::{fs, thread};
 
 use ratatui::Frame;
 use ratatui::crossterm::event::{
@@ -36,7 +38,12 @@ const TEXT: Color = Color::Reset;
 const KEY: Color = Color::Cyan;
 /// The selected row or button: one gray bar in the text color, faint and colored text included.
 const SELECTED: Style = Style::new().fg(TEXT).bg(Color::DarkGray).remove_modifier(Modifier::DIM);
-const HINTS: &[(&str, &str)] = &[("d", "delete"), ("s", "sort"), ("r", "rescan"), ("q", "quit")];
+// Finder is macOS only
+const HINTS: &[(&str, &str)] = if cfg!(target_os = "macos") {
+  &[("e", "finder"), ("c", "copy"), ("d", "delete"), ("s", "sort"), ("r", "rescan"), ("q", "quit")]
+} else {
+  &[("c", "copy"), ("d", "delete"), ("s", "sort"), ("r", "rescan"), ("q", "quit")]
+};
 /// Columns after the margin: SIZE, %, ITEMS, NAME, one blank cell between them.
 const WIDTHS: [Constraint; 4] =
   [Constraint::Length(6), Constraint::Length(5), Constraint::Length(7), Constraint::Fill(1)];
@@ -82,6 +89,8 @@ enum Action {
   None,
   Quit,
   Delete,
+  Reveal(PathBuf),
+  Copy(PathBuf),
 }
 
 /// Where the last frame put what a click hits.
@@ -157,6 +166,11 @@ impl App {
     tree.nodes[self.cur].kids.iter().position(|&x| x == self.sel).unwrap_or(0)
   }
 
+  /// The path of the selected entry, or of the current folder when it is empty.
+  fn target(&self, tree: &Tree) -> PathBuf {
+    tree.path(&self.root, if self.sel == NONE { self.cur } else { self.sel })
+  }
+
   fn select(&mut self, tree: &Tree, pos: usize) {
     self.top = false;
     let kids = &tree.nodes[self.cur].kids;
@@ -200,6 +214,11 @@ impl App {
       KeyCode::Right | KeyCode::Enter | KeyCode::Char('l') => self.open(&mut tree),
       KeyCode::Left | KeyCode::Backspace | KeyCode::Char('h') | KeyCode::Esc => self.back(&tree),
       KeyCode::Char('d') | KeyCode::Delete => self.ask_delete(&tree),
+      KeyCode::Char('e') if cfg!(target_os = "macos") => return Action::Reveal(self.target(&tree)),
+      KeyCode::Char('c') => {
+        self.msg = faint("Copied");
+        return Action::Copy(self.target(&tree));
+      }
       KeyCode::Char('s') => self.sort = self.sort.next(),
       KeyCode::Char('r') => self.rescan(&mut tree),
       _ => {}
@@ -577,9 +596,60 @@ pub fn run(root: PathBuf) -> Res<()> {
           term.draw(|f| app.draw(f))?;
           app.delete(id);
         }
+        Action::Reveal(path) => reveal(&path),
+        Action::Copy(path) => copy(&path.to_string_lossy()),
       }
     }
   })
+}
+
+/// Shows `path` selected in Finder. Spawned without stdio and reaped on a thread, so the UI never
+/// waits and no zombie stays.
+fn reveal(path: &Path) {
+  let mut open = Command::new("/usr/bin/open");
+  open.arg("-R").arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+  if let Ok(mut child) = open.spawn() {
+    thread::spawn(move || child.wait());
+  }
+}
+
+/// Puts `text` on the clipboard with pbcopy, written and reaped on a thread as in `reveal`.
+/// pbcopy reads its input in the locale's encoding, so the UTF-8 text gets a UTF-8 locale.
+#[cfg(target_os = "macos")]
+fn copy(text: &str) {
+  let mut pbcopy = Command::new("/usr/bin/pbcopy");
+  pbcopy.env("LC_ALL", "en_US.UTF-8").stdin(Stdio::piped());
+  pbcopy.stdout(Stdio::null()).stderr(Stdio::null());
+  if let Ok(mut child) = pbcopy.spawn() {
+    let (stdin, text) = (child.stdin.take(), text.to_string());
+    thread::spawn(move || {
+      // closing stdin ends pbcopy's input
+      stdin.map(|mut x| x.write_all(text.as_bytes()));
+      child.wait()
+    });
+  }
+}
+
+/// Puts `text` on the clipboard through the terminal (OSC 52), which works over ssh too in the
+/// terminals that support it.
+#[cfg(not(target_os = "macos"))]
+fn copy(text: &str) {
+  let mut out = io::stdout();
+  _ = write!(out, "\x1b]52;c;{}\x07", base64(text.as_bytes())).and_then(|_| out.flush());
+}
+
+#[cfg(not(target_os = "macos"))]
+fn base64(data: &[u8]) -> String {
+  const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  let mut out = String::new();
+  for chunk in data.chunks(3) {
+    let n = chunk.iter().enumerate().fold(0, |n, (i, &b)| n | u32::from(b) << (16 - 8 * i));
+    for i in 0..4 {
+      out.push(if i <= chunk.len() { ABC[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+    }
+  }
+
+  out
 }
 
 /// Clicks and the wheel go to dudl while it lives, instead of selecting text in the terminal.
@@ -945,6 +1015,24 @@ mod tests {
   }
 
   #[test]
+  fn copies_the_path_and_shows_it_in_finder() {
+    let dir = tmp("copy");
+    fs::create_dir(dir.join("empty")).unwrap();
+
+    let mut a = app(&dir);
+    assert_eq!(press(&mut a, &[KeyCode::Char('c')]), Action::Copy(dir.join("empty")));
+    assert_eq!(a.msg.content, "Copied");
+    let finder =
+      if cfg!(target_os = "macos") { Action::Reveal(dir.join("empty")) } else { Action::None };
+    assert_eq!(press(&mut a, &[KeyCode::Char('e')]), finder);
+
+    // in an empty folder, the folder
+    press(&mut a, &[KeyCode::Enter]);
+    assert_eq!(press(&mut a, &[KeyCode::Char('c')]), Action::Copy(dir.join("empty")));
+    fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
   fn keys_work_in_a_cyrillic_layout() {
     let dir = tmp("layout");
     fs::write(dir.join("file"), b"x").unwrap();
@@ -977,7 +1065,7 @@ mod tests {
     assert!(shown.contains("SIZE ↓     %   ITEMS NAME"), "{shown}");
     assert!(shown.contains(&format!("dudl v{} ─╮", env!("CARGO_PKG_VERSION"))), "{shown}");
     assert!(shown.contains(" free · scan 0."), "{shown}");
-    assert!(shown.contains("delete | sort | rescan | quit ─╯"), "{shown}");
+    assert!(shown.contains("copy | delete | sort | rescan | quit ─╯"), "{shown}");
 
     // the status gives way to the hints
     a.msg = text("Deleted node_modules/, freed 1.5G");
@@ -1014,6 +1102,15 @@ mod tests {
       [(999, "999"), (8_800, "8.8k"), (9_960, "10k"), (597_000, "597k"), (2_300_000, "2.3M")];
     for (n, want) in counts {
       assert_eq!(fmt_count(n), want);
+    }
+  }
+
+  #[cfg(not(target_os = "macos"))]
+  #[test]
+  fn encodes_base64() {
+    for (text, want) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("/ü", "L8O8")]
+    {
+      assert_eq!(base64(text.as_bytes()), want);
     }
   }
 }
