@@ -6,8 +6,8 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering::SeqCst;
-use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::{fs, io};
 
@@ -83,8 +83,6 @@ pub struct Scan {
   tree: Mutex<Tree>,
   /// Folders listed or waiting to be listed.
   pending: AtomicUsize,
-  /// Folders that could not be read since the last `reset_errors`.
-  pub errors: AtomicU64,
 }
 
 impl Scan {
@@ -103,7 +101,7 @@ impl Scan {
       other_fs: false,
     };
     let tree = Mutex::new(Tree { nodes: vec![node] });
-    let scan = Arc::new(Self { tree, pending: AtomicUsize::new(0), errors: AtomicU64::new(0) });
+    let scan = Arc::new(Self { tree, pending: AtomicUsize::new(0) });
     scan.start(0, root.to_path_buf())?;
     Ok(scan)
   }
@@ -136,10 +134,7 @@ impl Scan {
     let mut dirs = vec![];
 
     match listed {
-      Err(_) => {
-        tree.nodes[id].err = true;
-        self.errors.fetch_add(1, SeqCst);
-      }
+      Err(_) => tree.nodes[id].err = true,
       Ok(entries) => {
         let size: u64 = entries.iter().map(|x| x.size).sum();
         let items = entries.len() as i64;
@@ -164,10 +159,6 @@ impl Scan {
     }
 
     self.pending.fetch_sub(1, SeqCst);
-  }
-
-  pub fn reset_errors(&self) {
-    self.errors.store(0, SeqCst);
   }
 }
 
@@ -475,7 +466,6 @@ pub(crate) mod tests {
 
     let sc = scan(&dir);
     assert!(find(&sc.tree(), 0, "locked").err);
-    assert_eq!(sc.errors.load(SeqCst), 1);
 
     fs::set_permissions(dir.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
     fs::remove_dir_all(&dir).unwrap();

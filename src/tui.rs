@@ -1,30 +1,38 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/dudl
 //! Terminal UI: browse the tree by size while it is scanned, delete what takes space.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ffi::CString;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::Ordering::SeqCst;
 use std::time::{Duration, Instant};
 
 use ratatui::Frame;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Flex, Layout, Margin, Rect};
-use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
   Block, BorderType, Cell, Clear, Padding, Paragraph, Row, Scrollbar, ScrollbarOrientation,
-  ScrollbarState, Table, TableState,
+  ScrollbarState, Table,
 };
 
 use crate::scan::{NONE, Scan, Tree};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
+// the colors of macmon: the terminal's own palette, so dudl follows its theme
 const BORDER: Color = Color::DarkGray;
+/// Secondary text: totals, separators, zeros.
+const DIM: Color = Color::DarkGray;
+const TEXT: Color = Color::Reset;
+/// The key in a hint or a button; no value uses cyan.
+const KEY: Color = Color::Cyan;
+/// The selected row or button: one gray bar in the text color, faint and colored text included.
+const SELECTED: Style = Style::new().fg(TEXT).bg(Color::DarkGray).remove_modifier(Modifier::DIM);
 const HINTS: [(&str, &str); 5] =
   [("space", "mark"), ("d", "delete"), ("s", "sort"), ("r", "rescan"), ("q", "quit")];
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
@@ -82,7 +90,9 @@ struct App {
   sort: Sort,
   marks: HashSet<usize>,
   confirm: Option<Vec<usize>>,
-  msg: String,
+  /// The dialog's Yes button is selected, not No.
+  yes: bool,
+  msg: Span<'static>,
   /// Free and total bytes of the filesystem.
   disk: Option<(u64, u64)>,
   /// When the running scan started.
@@ -92,10 +102,10 @@ struct App {
 impl App {
   fn new(root: PathBuf, scan: Arc<Scan>) -> Self {
     let disk = disk_space(&root);
-    let (marks, confirm, msg, started) =
-      (HashSet::new(), None, String::new(), Some(Instant::now()));
+    let (marks, confirm, yes, msg, started) =
+      (HashSet::new(), None, true, Span::default(), Some(Instant::now()));
     let (cur, sel, top, offset, page, sort) = (0, NONE, true, 0, 10, Sort::Size);
-    Self { root, scan, cur, sel, top, offset, page, sort, marks, confirm, msg, disk, started }
+    Self { root, scan, cur, sel, top, offset, page, sort, marks, confirm, yes, msg, disk, started }
   }
 
   /// Sorts the current folder, which the scan keeps changing, and keeps the selection in it.
@@ -127,8 +137,11 @@ impl App {
 
     if self.confirm.is_some() {
       match code {
-        KeyCode::Char('y') | KeyCode::Enter => return Action::Delete,
-        KeyCode::Char('n' | 'q') | KeyCode::Esc => self.confirm = None,
+        KeyCode::Char('y') => return Action::Delete,
+        KeyCode::Enter if self.yes => return Action::Delete,
+        KeyCode::Char('n' | 'q') | KeyCode::Esc | KeyCode::Enter => self.confirm = None,
+        KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab => self.yes = !self.yes,
+        KeyCode::Char('h' | 'l') => self.yes = !self.yes,
         _ => {}
       }
 
@@ -138,7 +151,7 @@ impl App {
     let scan = self.scan.clone();
     let mut tree = scan.tree();
     self.refresh(&mut tree);
-    self.msg.clear();
+    self.msg = Span::default();
 
     let pos = self.pos(&tree);
     match code {
@@ -171,12 +184,12 @@ impl App {
     }
 
     if x.other_fs {
-      self.msg = "Another filesystem, not scanned: run dudl on it".into();
+      self.msg = faint("Another filesystem, not scanned: run dudl on it");
       return;
     }
 
     if x.err {
-      self.msg = "No access to this folder".into();
+      self.msg = faint("No access to this folder");
       return;
     }
 
@@ -211,21 +224,17 @@ impl App {
     let kids = tree.nodes[self.cur].kids.iter().copied();
     let targets: Vec<usize> = kids.filter(picked).filter(|&x| !tree.nodes[x].other_fs).collect();
     if !targets.is_empty() {
-      self.confirm = Some(targets);
+      (self.confirm, self.yes) = (Some(targets), true);
     }
   }
 
   fn rescan(&mut self, tree: &mut Tree) {
-    if !self.scan.busy() {
-      self.scan.reset_errors();
-    }
-
     tree.clear(self.cur);
     self.marks.clear();
     self.top = true;
     match self.scan.start(self.cur, tree.path(&self.root, self.cur)) {
       Ok(()) => _ = self.started.get_or_insert_with(Instant::now),
-      Err(e) => self.msg = format!("Cannot rescan: {e}"),
+      Err(e) => self.msg = warn(format!("Cannot rescan: {e}")),
     }
   }
 
@@ -267,9 +276,9 @@ impl App {
     self.marks.clear();
     self.disk = disk_space(&self.root);
     self.msg = match errs.as_slice() {
-      [] => format!("Deleted {done} {}, freed {}", plural(done, "item"), fmt_size(freed)),
-      [e] => format!("Freed {}, failed {e}", fmt_size(freed)),
-      [e, ..] => format!("Freed {}, failed {e} and {} more", fmt_size(freed), errs.len() - 1),
+      [] => faint(format!("Deleted {done} {}, freed {}", plural(done, "item"), fmt_size(freed))),
+      [e] => warn(format!("Freed {}, failed {e}", fmt_size(freed))),
+      [e, ..] => warn(format!("Freed {}, failed {e} and {} more", fmt_size(freed), errs.len() - 1)),
     };
   }
 
@@ -283,13 +292,8 @@ impl App {
     let busy = scan.busy();
     if !busy && let Some(started) = self.started.take() {
       self.disk = disk_space(&self.root);
-      if self.msg.is_empty() {
-        self.msg = format!("Scanned in {:.1} s", started.elapsed().as_secs_f64());
-        let errors = scan.errors.load(SeqCst);
-        if errors > 0 {
-          let hint = if cfg!(target_os = "macos") { ": allow Full Disk Access" } else { "" };
-          self.msg += &format!(", {errors} {} unreadable{hint}", plural(errors, "folder"));
-        }
+      if self.msg.content.is_empty() {
+        self.msg = faint(format!("Scanned in {:.1} s", started.elapsed().as_secs_f64()));
       }
     }
 
@@ -307,26 +311,31 @@ impl App {
     let path = shorten(&path, room);
 
     let status = match self.started {
-      _ if !self.msg.is_empty() => self.msg.clone().yellow(),
+      _ if !self.msg.content.is_empty() => self.msg.clone(),
       Some(t) => {
         let spin = SPINNER[(t.elapsed().as_millis() / 100) as usize % SPINNER.len()];
-        format!("{spin} scanning {:.1} s", t.elapsed().as_secs_f64()).cyan()
+        faint(format!("{spin} scanning {:.1} s", t.elapsed().as_secs_f64()))
       }
       None => match self.disk {
-        Some((free, _)) => format!("{} free", fmt_size(free)).dim(),
-        None => "".into(),
+        Some((free, _)) => faint(format!("{} free", fmt_size(free))),
+        None => Span::default(),
       },
     };
 
-    let mut block = frame(BORDER)
-      .title(left(BORDER, vec![path.into(), info.dim()]))
-      .title_bottom(left(BORDER, vec![status]))
-      .title_bottom(right(BORDER, hints(&HINTS)));
-    if !version.is_empty() {
-      block = block.title(right(BORDER, vec![version.into()]));
+    // the status gives way to the hints, with a dash between them: `╰─ status ─ hints ─╯`
+    let hints = hints(&HINTS);
+    let room = width.saturating_sub(9 + hints.iter().map(Span::width).sum::<usize>());
+    let mut block = frame().title(left(vec![text(path), dim(info)])).title_bottom(right(hints));
+    if room >= 8 && !status.content.is_empty() {
+      let status = Span::styled(shorten_end(&status.content, room), status.style);
+      block = block.title_bottom(left(vec![status]));
     }
 
-    let inner = block.inner(area).inner(Margin::new(1, 0));
+    if !version.is_empty() {
+      block = block.title(right(vec![text(version)]));
+    }
+
+    let inner = block.inner(area);
     f.render_widget(block, area);
 
     let h = (inner.height as usize).saturating_sub(1).max(1);
@@ -338,22 +347,34 @@ impl App {
       self.offset = pos + 1 - h;
     }
 
-    self.draw_rows(f, &tree, inner, busy);
-    let len = tree.nodes[self.cur].kids.len();
-    if len > h {
-      let mut state = ScrollbarState::new(len - h + 1).position(self.offset);
+    // one blank cell between the columns and each border, as in macmon
+    self.draw_rows(f, &tree, inner.inner(Margin::new(1, 0)), busy);
+    let kids = &tree.nodes[self.cur].kids;
+    if let Some(at) =
+      kids.iter().position(|&x| x == self.sel).and_then(|x| x.checked_sub(self.offset))
+      && at < h
+    {
+      // from border to border, so the row reads as one bar
+      let row = Rect { y: inner.y + 1 + at as u16, height: 1, ..inner };
+      f.buffer_mut().set_style(row, SELECTED);
+    }
+
+    // over the right border: `↑` and `↓` at the ends, the thumb between them
+    if kids.len() > h && h >= 3 {
+      let mut state = ScrollbarState::new(kids.len() - h + 1).position(self.offset);
       let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
-        .begin_symbol(None)
-        .end_symbol(None)
+        .begin_symbol(Some("↑"))
+        .end_symbol(Some("↓"))
         .track_symbol(None)
         .thumb_symbol("┃")
-        .thumb_style(Color::Reset);
+        .style(BORDER)
+        .thumb_style(TEXT);
       let rows = Rect { y: inner.y + 1, height: h as u16, ..area };
       f.render_stateful_widget(bar, rows, &mut state);
     }
 
     if let Some(targets) = &self.confirm {
-      draw_confirm(f, &tree, targets);
+      draw_confirm(f, &tree, targets, self.yes);
     }
   }
 
@@ -367,71 +388,82 @@ impl App {
       };
 
       let [area] = Layout::vertical([Constraint::Length(1)]).flex(Flex::Center).areas(area);
-      f.render_widget(Line::from(text).dim().centered(), area);
+      f.render_widget(Line::from(dim(text)).centered(), area);
       return;
     }
 
-    let arrow =
-      |x: Sort, name: &str| if self.sort == x { format!("{name} ↓") } else { name.into() };
+    // bold; the sorted column in the text color with its order, the others dim
+    let head = |x: Option<Sort>, name: &str| {
+      let (color, name) = match x {
+        Some(Sort::Name) if self.sort == Sort::Name => (TEXT, format!("{name} ↑")),
+        Some(x) if self.sort == x => (TEXT, format!("{name} ↓")),
+        _ => (DIM, name.into()),
+      };
+
+      Span::styled(name, Style::new().fg(color).add_modifier(Modifier::BOLD))
+    };
     let header = Row::new([
       Cell::from(""),
-      Cell::from(Line::from(arrow(Sort::Size, "SIZE")).right_aligned()),
-      Cell::from(""),
-      Cell::from(Line::from("%").right_aligned()),
-      Cell::from(Line::from(arrow(Sort::Items, "ITEMS")).right_aligned()),
-      Cell::from(arrow(Sort::Name, "NAME")),
-    ])
-    .dim();
+      Cell::from(Line::from(head(Some(Sort::Size), "SIZE")).right_aligned()),
+      Cell::from(Line::from(head(None, "%")).right_aligned()),
+      Cell::from(Line::from(head(Some(Sort::Items), "ITEMS")).right_aligned()),
+      Cell::from(head(Some(Sort::Name), "NAME")),
+    ]);
 
     let total = cur.size.max(1) as f64;
-    let largest = cur.kids.iter().map(|&x| tree.nodes[x].size).max().unwrap_or(0).max(1) as f64;
     let rows = cur.kids.iter().skip(self.offset).take(area.height as usize).map(|&id| {
       let x = &tree.nodes[id];
       let marked = self.marks.contains(&id);
+      let share = x.size as f64 / total;
+      let (size, pct) = match x.size {
+        _ if x.other_fs => (dim("-"), dim("-")),
+        0 => (dim("0B"), dim("0.0")),
+        _ => {
+          let color = gradient(share);
+          (
+            Span::styled(fmt_size(x.size), color),
+            Span::styled(format!("{:.1}", share * 100.0), color),
+          )
+        }
+      };
+
+      let items = match x.items {
+        _ if !x.is_dir || x.other_fs => Span::default(),
+        0 => dim("0"),
+        n => text(fmt_count(n)),
+      };
+
       let name = x.name.to_string_lossy();
-      let name = match x.is_dir {
-        true => Span::from(format!("{name}/")).blue().bold(),
-        false => Span::from(name),
-      };
-
-      let name = if marked { name.yellow() } else { name };
+      let name = if x.is_dir { format!("{name}/") } else { name.into_owned() };
+      let name = Span::styled(name, if marked { Color::Yellow } else { TEXT });
       let note = match (x.other_fs, x.err) {
-        (true, _) => "  other filesystem".dim(),
-        (_, true) => "  no access".red(),
-        _ => "".into(),
+        (true, _) => dim("  other filesystem"),
+        (_, true) => warn("  no access"),
+        _ => Span::default(),
       };
-
-      let items = if x.is_dir && !x.other_fs { fmt_count(x.items) } else { String::new() };
-      let share = format!("{:.1}", x.size as f64 / total * 100.0);
 
       Row::new([
-        Cell::from(if marked { "●".yellow() } else { " ".into() }),
-        Cell::from(Line::from(fmt_size(x.size)).right_aligned()),
-        Cell::from(bar(x.size as f64 / largest, 10).cyan()),
-        Cell::from(Line::from(share).right_aligned().dim()),
-        Cell::from(Line::from(items).right_aligned().dim()),
+        Cell::from(if marked { Span::styled("●", Color::Yellow) } else { Span::default() }),
+        Cell::from(Line::from(size).right_aligned()),
+        Cell::from(Line::from(pct).right_aligned()),
+        Cell::from(Line::from(items).right_aligned()),
         Cell::from(Line::from(vec![name, note])),
       ])
     });
 
     let widths = [
       Constraint::Length(1),
-      Constraint::Length(10),
-      Constraint::Length(10),
+      Constraint::Length(6),
       Constraint::Length(5),
       Constraint::Length(7),
       Constraint::Fill(1),
     ];
-    // a background, not reverse video: bars and colors stay as they are; faint text would vanish
-    let table = Table::new(rows, widths)
-      .header(header)
-      .row_highlight_style(Style::new().bg(Color::DarkGray).remove_modifier(Modifier::DIM));
-    let sel = cur.kids.iter().position(|&x| x == self.sel).map(|x| x - self.offset);
-    f.render_stateful_widget(table, area, &mut TableState::default().with_selected(sel));
+    f.render_widget(Table::new(rows, widths).header(header), area);
   }
 }
 
-fn draw_confirm(f: &mut Frame, tree: &Tree, targets: &[usize]) {
+/// The dialog before a delete, as macmon's popups: what goes and its sizes, Yes and No buttons.
+fn draw_confirm(f: &mut Frame, tree: &Tree, targets: &[usize], yes: bool) {
   let size: u64 = targets.iter().map(|&x| tree.nodes[x].size).sum();
   let n = targets.len() as u64;
   let w = 56.min(f.area().width.saturating_sub(4));
@@ -445,23 +477,30 @@ fn draw_confirm(f: &mut Frame, tree: &Tree, targets: &[usize]) {
     let name = if x.is_dir { format!("{name}/") } else { name.into_owned() };
     let name = shorten(&name, room.saturating_sub(size.len() + 2));
     let gap = " ".repeat(room.saturating_sub(name.chars().count() + size.len()));
-    let name = if x.is_dir { name.blue().bold() } else { name.into() };
-    lines.push(Line::from(vec![name, gap.into(), size.into()]));
+    lines.push(Line::from(vec![text(name), gap.into(), text(size)]));
   }
 
   if targets.len() > 8 {
-    lines.push(Line::from(format!("… and {} more", targets.len() - 8)).dim());
+    lines.push(Line::from(dim(format!("… and {} more", targets.len() - 8))));
   }
 
-  lines.push(Line::from(""));
-  lines.push(Line::from("This cannot be undone.").dim());
+  // the selected button a gray bar; the others with dim brackets, their letter a key
+  let button = |label: &'static str, on: bool| match on {
+    true => vec![Span::styled(format!("[ {label} ]"), SELECTED)],
+    false => vec![dim("[ "), key(&label[..1]), faint(&label[1..]), dim(" ]")],
+  };
+  let mut buttons = button("Yes", yes);
+  buttons.push("   ".into());
+  buttons.extend(button("No", !yes));
+  lines.extend([Line::from(""), Line::from(dim("This cannot be undone.")), Line::from("")]);
+  lines.push(Line::from(buttons).centered());
 
-  let title = format!("Delete {n} {} · {}", plural(n, "item"), fmt_size(size));
-  let block = frame(Color::Red)
-    .title(left(Color::Red, vec![title.bold()]))
-    .title_bottom(right(Color::Red, hints(&[("y", "yes"), ("n", "no")])))
-    .padding(Padding::new(2, 2, 1, 0));
-  let h = (lines.len() as u16 + 3).min(f.area().height);
+  let title = format!("Delete {n} {}?", plural(n, "item"));
+  let block = frame()
+    .title(left(vec![heading(title)]))
+    .title(right(vec![text(fmt_size(size))]))
+    .padding(Padding::new(2, 2, 1, 1));
+  let h = (lines.len() as u16 + 4).min(f.area().height);
   let area = centered(f.area(), w, h);
   f.render_widget(Clear, area);
   f.render_widget(Paragraph::new(lines).block(block), area);
@@ -488,7 +527,7 @@ pub fn run(root: PathBuf) -> Res<()> {
         Action::Quit => return Ok(()),
         Action::Delete => {
           let targets = app.confirm.take().unwrap_or_default();
-          app.msg = "Deleting…".into();
+          app.msg = faint("Deleting…");
           term.draw(|f| app.draw(f))?;
           app.delete(&targets);
         }
@@ -500,26 +539,26 @@ pub fn run(root: PathBuf) -> Res<()> {
 // MARK: Helpers
 
 /// A rounded box with titles in the default text color.
-fn frame(border: Color) -> Block<'static> {
+fn frame() -> Block<'static> {
   Block::bordered()
     .border_type(BorderType::Rounded)
-    .border_style(border)
-    .title_style(Style::new().fg(Color::Reset))
+    .border_style(BORDER)
+    .title_style(Style::new().fg(TEXT))
 }
 
 /// A title on the left of a border: `╭─ text ──`.
-fn left(border: Color, spans: Vec<Span<'static>>) -> Line<'static> {
-  let mut line = vec![Span::styled("─ ", border)];
+fn left(spans: Vec<Span<'static>>) -> Line<'static> {
+  let mut line = vec![Span::styled("─ ", BORDER)];
   line.extend(spans);
   line.push(" ".into());
   Line::from(line)
 }
 
 /// A title on the right of a border: `── text ─╮`.
-fn right(border: Color, spans: Vec<Span<'static>>) -> Line<'static> {
+fn right(spans: Vec<Span<'static>>) -> Line<'static> {
   let mut line = vec![Span::raw(" ")];
   line.extend(spans);
-  line.push(Span::styled(" ─", border));
+  line.push(Span::styled(" ─", BORDER));
   Line::from(line).right_aligned()
 }
 
@@ -530,23 +569,60 @@ fn centered(area: Rect, w: u16, h: u16) -> Rect {
   area
 }
 
-/// Key hints joined by `|`: a letter key is lit inside its label (`quit`), other keys go before it.
+/// Key hints joined by a dim `|`: a letter key is lit inside its label (`quit`), other keys go
+/// before it.
 fn hints(items: &[(&'static str, &'static str)]) -> Vec<Span<'static>> {
   let mut spans = vec![];
-  for (i, &(key, label)) in items.iter().enumerate() {
+  for (i, &(k, label)) in items.iter().enumerate() {
     if i > 0 {
-      spans.push(Span::styled(" | ", BORDER));
+      spans.push(dim(" | "));
     }
 
-    match label.find(key) {
-      Some(at) if key.len() == 1 => {
-        spans.extend([label[..at].dim(), key.cyan().bold(), label[at + 1..].dim()])
+    match label.find(k) {
+      Some(at) if k.len() == 1 => {
+        spans.extend([faint(&label[..at]), key(k), faint(&label[at + 1..])])
       }
-      _ => spans.extend([key.cyan().bold(), format!(" {label}").dim()]),
+      _ => spans.extend([key(k), faint(format!(" {label}"))]),
     }
   }
 
   spans
+}
+
+// MARK: Theme
+
+fn text(x: impl Into<Cow<'static, str>>) -> Span<'static> {
+  Span::styled(x, TEXT)
+}
+
+fn dim(x: impl Into<Cow<'static, str>>) -> Span<'static> {
+  Span::styled(x, DIM)
+}
+
+/// The text color made faint, which reads the same in light and dark themes: labels, status.
+fn faint(x: impl Into<Cow<'static, str>>) -> Span<'static> {
+  Span::styled(x, Style::new().fg(TEXT).add_modifier(Modifier::DIM))
+}
+
+fn heading(x: impl Into<Cow<'static, str>>) -> Span<'static> {
+  Span::styled(x, Style::new().fg(TEXT).add_modifier(Modifier::BOLD))
+}
+
+fn key(x: impl Into<Cow<'static, str>>) -> Span<'static> {
+  Span::styled(x, KEY)
+}
+
+fn warn(x: impl Into<Cow<'static, str>>) -> Span<'static> {
+  Span::styled(x, Color::Red)
+}
+
+/// Green up to a third of the folder, yellow up to two thirds, red above: macmon's load colors.
+fn gradient(share: f64) -> Color {
+  match share {
+    x if x <= 1.0 / 3.0 => Color::Green,
+    x if x <= 2.0 / 3.0 => Color::Yellow,
+    _ => Color::Red,
+  }
 }
 
 /// The Latin letter on the same key of a Russian or Ukrainian layout, so keys work in either.
@@ -569,6 +645,16 @@ fn shorten(text: &str, room: usize) -> String {
   }
 
   format!("…{}", text.chars().skip(n + 1 - room.max(1)).collect::<String>())
+}
+
+/// The start of `text` in at most `room` chars.
+fn shorten_end(text: &str, room: usize) -> String {
+  if text.chars().count() <= room {
+    return text.into();
+  }
+
+  let head: String = text.chars().take(room.saturating_sub(1)).collect();
+  format!("{}…", head.trim_end())
 }
 
 /// Free and total bytes of the filesystem holding `path`.
@@ -598,40 +684,38 @@ fn plural(n: u64, word: &str) -> String {
   if n == 1 { word.into() } else { format!("{word}s") }
 }
 
+/// Bytes in the most readable unit, as macmon: `512B`, `64K`, `286M`, `1.5G`, `128G`, `2.0T`. The
+/// unit follows the rounded value, so 1023.9 MiB reads `1.0G`.
 fn fmt_size(bytes: u64) -> String {
-  const UNITS: [&str; 5] = ["KiB", "MiB", "GiB", "TiB", "PiB"];
+  const UNITS: [&str; 5] = ["K", "M", "G", "T", "P"];
   if bytes < 1024 {
-    return format!("{bytes} B");
+    return format!("{bytes}B");
   }
 
   let mut v = bytes as f64 / 1024.0;
   let mut i = 0;
-  while v >= 1024.0 && i < UNITS.len() - 1 {
+  while v >= 1023.5 && i < UNITS.len() - 1 {
     v /= 1024.0;
     i += 1;
   }
 
-  format!("{v:.1} {}", UNITS[i])
+  // tenths from `G` on, up to `99.9`
+  match (i, v) {
+    (0 | 1, _) => format!("{v:.0}{}", UNITS[i]),
+    (_, v) if v < 99.95 => format!("{v:.1}{}", UNITS[i]),
+    _ => format!("{v:.0}{}", UNITS[i]),
+  }
 }
 
+/// A count in at most 4 chars: `999`, `8.8k`, `597k`, `1.1M`, `12M`.
 fn fmt_count(n: u64) -> String {
   match n {
     0..1_000 => n.to_string(),
-    1_000..1_000_000 => format!("{:.1}k", n as f64 / 1e3),
-    _ => format!("{:.1}M", n as f64 / 1e6),
+    1_000..9_950 => format!("{:.1}k", n as f64 / 1e3),
+    9_950..999_500 => format!("{:.0}k", n as f64 / 1e3),
+    999_500..9_950_000 => format!("{:.1}M", n as f64 / 1e6),
+    _ => format!("{:.0}M", n as f64 / 1e6),
   }
-}
-
-/// A bar `width` cells wide, filled to `ratio` in eighths of a cell.
-fn bar(ratio: f64, width: usize) -> String {
-  const PARTS: [char; 7] = ['▏', '▎', '▍', '▌', '▋', '▊', '▉'];
-  let eighths = (ratio.clamp(0.0, 1.0) * (width * 8) as f64).round() as usize;
-  let mut s = "█".repeat(eighths / 8);
-  if !eighths.is_multiple_of(8) {
-    s.push(PARTS[eighths % 8 - 1]);
-  }
-
-  format!("{s:<width$}")
 }
 
 #[cfg(test)]
@@ -663,8 +747,8 @@ mod tests {
     kids.iter().map(|&x| tree.nodes[x].name.to_string_lossy().into_owned()).collect()
   }
 
-  fn screen(app: &mut App) -> String {
-    let mut term = Terminal::new(TestBackend::new(160, 12)).unwrap();
+  fn screen(app: &mut App, width: u16) -> String {
+    let mut term = Terminal::new(TestBackend::new(width, 12)).unwrap();
     term.draw(|f| app.draw(f)).unwrap();
     term.backend().buffer().content.iter().map(|x| x.symbol()).collect()
   }
@@ -708,6 +792,8 @@ mod tests {
     let before = a.scan.tree().nodes[0].size;
     press(&mut a, &[KeyCode::Char('d'), KeyCode::Char('n')]);
     assert!(a.confirm.is_none());
+    assert_eq!(press(&mut a, &[KeyCode::Char('d'), KeyCode::Right, KeyCode::Enter]), Action::None);
+    assert!(a.confirm.is_none());
     assert!(dir.join("junk").exists());
 
     assert_eq!(press(&mut a, &[KeyCode::Char('d'), KeyCode::Char('y')]), Action::Delete);
@@ -719,7 +805,7 @@ mod tests {
     let tree = a.scan.tree();
     assert_eq!(tree.nodes[0].items, 1);
     assert!(tree.nodes[0].size + 200_000 <= before);
-    assert!(a.msg.starts_with("Deleted 1 item, freed"));
+    assert!(a.msg.content.starts_with("Deleted 1 item, freed"));
     fs::remove_dir_all(&dir).unwrap();
   }
 
@@ -774,31 +860,46 @@ mod tests {
     fs::write(dir.join("folder/data"), vec![1; 100_000]).unwrap();
 
     let mut a = app(&dir);
-    let text = screen(&mut a);
-    assert!(text.contains("folder/"), "{text}");
-    assert!(text.contains("SIZE ↓"), "{text}");
-    assert!(text.contains(&format!("dudl v{} ─╮", env!("CARGO_PKG_VERSION"))), "{text}");
-    assert!(text.contains("mark | delete | sort | rescan | quit ─╯"), "{text}");
-    assert!(text.contains("Scanned in"), "{text}");
+    let shown = screen(&mut a, 160);
+    assert!(shown.contains("folder/"), "{shown}");
+    assert!(shown.contains("SIZE ↓     %   ITEMS NAME"), "{shown}");
+    assert!(shown.contains(&format!("dudl v{} ─╮", env!("CARGO_PKG_VERSION"))), "{shown}");
+    assert!(shown.contains("╰─ Scanned in "), "{shown}");
+    assert!(shown.contains("mark | delete | sort | rescan | quit ─╯"), "{shown}");
+
+    // the status gives way to the hints
+    a.msg = text("Deleted 12 items, freed 1.5G");
+    let shown = screen(&mut a, 62);
+    assert!(shown.contains("╰─ Deleted 12… ─ space mark | delete"), "{shown}");
 
     press(&mut a, &[KeyCode::Char('d')]);
-    let text = screen(&mut a);
-    assert!(text.contains("─ Delete 1 item · "), "{text}");
-    assert!(text.contains("yes | no ─╯"), "{text}");
+    let shown = screen(&mut a, 160);
+    assert!(shown.contains("─ Delete 1 item? ─"), "{shown}");
+    assert!(shown.contains("[ Yes ]   [ No ]"), "{shown}");
     fs::remove_dir_all(&dir).unwrap();
   }
 
   #[test]
   fn formats_numbers() {
-    for (bytes, want) in [(0, "0 B"), (1023, "1023 B"), (1536, "1.5 KiB"), (5 << 30, "5.0 GiB")] {
-      assert_eq!(fmt_size(bytes), want);
+    let sizes = [
+      (0, "0B"),
+      (1023, "1023B"),
+      (4096, "4K"),
+      (286 << 20, "286M"),
+      ((1 << 30) - (1 << 16), "1.0G"),
+      (5 << 30, "5.0G"),
+      (13_300 << 20, "13.0G"),
+      (165_500 << 20, "162G"),
+      (3 << 40, "3.0T"),
+    ];
+    for (bytes, want) in sizes {
+      assert_eq!(fmt_size(bytes), want, "{bytes}");
     }
 
-    for (n, want) in [(999, "999"), (1_500, "1.5k"), (2_300_000, "2.3M")] {
+    let counts =
+      [(999, "999"), (8_800, "8.8k"), (9_960, "10k"), (597_000, "597k"), (2_300_000, "2.3M")];
+    for (n, want) in counts {
       assert_eq!(fmt_count(n), want);
     }
-
-    assert_eq!(bar(0.5, 4), "██  ");
-    assert_eq!(bar(1.0 / 16.0, 2), "▏ ");
   }
 }
