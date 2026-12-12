@@ -21,6 +21,9 @@ Keys:
   ← h Bksp   back              r       rescan this folder
   g G        first, last       q       quit
 
+Mouse: click a header to sort, a row to select, the selected folder to open;
+the wheel moves the selection.
+
 Options:
   -h, --help     Print help
   -V, --version  Print version";

@@ -3,15 +3,19 @@
 
 use std::borrow::Cow;
 use std::ffi::CString;
-use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use std::{fs, io};
 
 use ratatui::Frame;
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use ratatui::layout::{Constraint, Flex, Layout, Margin, Rect};
+use ratatui::crossterm::event::{
+  self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+  KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::crossterm::execute;
+use ratatui::layout::{Constraint, Flex, Layout, Margin, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
@@ -36,6 +40,8 @@ const HINTS: &[(&str, &str)] = &[("d", "delete"), ("s", "sort"), ("r", "rescan")
 /// Columns after the margin: SIZE, %, ITEMS, NAME, one blank cell between them.
 const WIDTHS: [Constraint; 4] =
   [Constraint::Length(6), Constraint::Length(5), Constraint::Length(7), Constraint::Fill(1)];
+/// Rows the selection moves for one step of the wheel.
+const WHEEL: usize = 3;
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -78,6 +84,15 @@ enum Action {
   Delete,
 }
 
+/// Where the last frame put what a click hits.
+#[derive(Default)]
+struct Hits {
+  heads: Vec<(Sort, Rect)>,
+  rows: Rect,
+  yes: Rect,
+  no: Rect,
+}
+
 struct App {
   root: PathBuf,
   scan: Arc<Scan>,
@@ -100,6 +115,7 @@ struct App {
   started: Option<Instant>,
   /// How long the last scan took.
   took: Option<Duration>,
+  hits: Hits,
 }
 
 impl App {
@@ -107,8 +123,25 @@ impl App {
     let disk = disk_space(&root);
     let (confirm, yes, msg, started, took) =
       (None, true, Span::default(), Some(Instant::now()), None);
-    let (cur, sel, top, offset, page, sort) = (0, NONE, true, 0, 10, Sort::Size);
-    Self { root, scan, cur, sel, top, offset, page, sort, confirm, yes, msg, disk, started, took }
+    let (cur, sel, top, offset, page, sort, hits) =
+      (0, NONE, true, 0, 10, Sort::Size, Hits::default());
+    Self {
+      root,
+      scan,
+      cur,
+      sel,
+      top,
+      offset,
+      page,
+      sort,
+      confirm,
+      yes,
+      msg,
+      disk,
+      started,
+      took,
+      hits,
+    }
   }
 
   /// Sorts the current folder, which the scan keeps changing, and keeps the selection in it.
@@ -170,6 +203,51 @@ impl App {
       KeyCode::Char('s') => self.sort = self.sort.next(),
       KeyCode::Char('r') => self.rescan(&mut tree),
       _ => {}
+    }
+
+    Action::None
+  }
+
+  /// A click on a header sorts by it, on a row selects it, on the selected row opens it; the
+  /// wheel moves the selection; in the dialog a click presses a button.
+  fn handle_mouse(&mut self, m: MouseEvent) -> Action {
+    let at = Position::new(m.column, m.row);
+    let wheel = match m.kind {
+      MouseEventKind::ScrollUp => -(WHEEL as isize),
+      MouseEventKind::ScrollDown => WHEEL as isize,
+      MouseEventKind::Down(MouseButton::Left) => 0,
+      _ => return Action::None,
+    };
+
+    if self.confirm.is_some() {
+      if wheel == 0 && self.hits.yes.contains(at) {
+        return Action::Delete;
+      }
+
+      if wheel == 0 && self.hits.no.contains(at) {
+        self.confirm = None;
+      }
+
+      return Action::None;
+    }
+
+    let scan = self.scan.clone();
+    let mut tree = scan.tree();
+    self.refresh(&mut tree);
+    self.msg = Span::default();
+
+    let pos = self.pos(&tree);
+    if wheel != 0 {
+      self.select(&tree, pos.saturating_add_signed(wheel));
+    } else if let Some(&(sort, _)) = self.hits.heads.iter().find(|(_, x)| x.contains(at)) {
+      self.sort = sort;
+    } else if self.hits.rows.contains(at) {
+      let i = self.offset + usize::from(at.y - self.hits.rows.y);
+      match tree.nodes[self.cur].kids.get(i) {
+        Some(&x) if x == self.sel => self.open(&mut tree),
+        Some(_) => self.select(&tree, i),
+        None => {}
+      }
     }
 
     Action::None
@@ -312,6 +390,8 @@ impl App {
     }
 
     // one blank cell between the columns and each border, as in macmon
+    self.hits =
+      Hits { rows: Rect { y: inner.y + 1, height: h as u16, ..inner }, ..Hits::default() };
     self.draw_rows(f, &tree, inner.inner(Margin::new(1, 0)), busy);
     let kids = &tree.nodes[self.cur].kids;
     if let Some(at) =
@@ -338,11 +418,11 @@ impl App {
     }
 
     if let Some(id) = self.confirm {
-      draw_confirm(f, &tree, &self.root, id, self.yes);
+      (self.hits.yes, self.hits.no) = draw_confirm(f, &tree, &self.root, id, self.yes);
     }
   }
 
-  fn draw_rows(&self, f: &mut Frame, tree: &Tree, area: Rect, busy: bool) {
+  fn draw_rows(&mut self, f: &mut Frame, tree: &Tree, area: Rect, busy: bool) {
     let cur = &tree.nodes[self.cur];
     if cur.kids.is_empty() {
       let text = match () {
@@ -415,13 +495,16 @@ impl App {
       ])
     });
 
+    let cols = Layout::horizontal(WIDTHS).spacing(1).split(Rect { height: 1, ..area });
+    let sorts = [Sort::Size, Sort::Size, Sort::Items, Sort::Name];
+    self.hits.heads = sorts.into_iter().zip(cols.iter().copied()).collect();
     f.render_widget(Table::new(rows, WIDTHS).header(header), area);
   }
 }
 
 /// The dialog before a delete, as macmon's popups: the entry, its path and size, Yes and No
-/// buttons.
-fn draw_confirm(f: &mut Frame, tree: &Tree, root: &Path, id: usize, yes: bool) {
+/// buttons. Returns where the buttons are.
+fn draw_confirm(f: &mut Frame, tree: &Tree, root: &Path, id: usize, yes: bool) -> (Rect, Rect) {
   let x = &tree.nodes[id];
   let size = fmt_size(x.size);
   let w = 60.min(f.area().width.saturating_sub(4));
@@ -452,20 +535,25 @@ fn draw_confirm(f: &mut Frame, tree: &Tree, root: &Path, id: usize, yes: bool) {
   // their letter a key
   let y = inner.y + 3;
   let mut at = inner.x + inner.width.saturating_sub(16) / 2;
-  for (label, on) in [("Yes", yes), ("No", !yes)] {
+  let mut rects = [Rect::default(); 2];
+  for (i, (label, on)) in [("Yes", yes), ("No", !yes)].into_iter().enumerate() {
     let line = match on {
       true => Line::from(Span::styled(format!("[ {label} ]"), SELECTED)),
       false => Line::from(vec![dim("[ "), key(&label[..1]), faint(&label[1..]), dim(" ]")]),
     };
 
-    f.render_widget(line, Rect::new(at, y, label.len() as u16 + 4, 1).intersection(inner));
+    rects[i] = Rect::new(at, y, label.len() as u16 + 4, 1).intersection(inner);
+    f.render_widget(line, rects[i]);
     at += label.len() as u16 + 7;
   }
+
+  (rects[0], rects[1])
 }
 
 pub fn run(root: PathBuf) -> Res<()> {
   let scan = Scan::new(&root)?;
   ratatui::run(|term| {
+    let _mouse = Mouse::capture()?;
     let mut app = App::new(root, scan);
     loop {
       term.draw(|f| app.draw(f))?;
@@ -476,6 +564,7 @@ pub fn run(root: PathBuf) -> Res<()> {
 
       let action = match event::read()? {
         Event::Key(key) if key.kind == KeyEventKind::Press => app.handle_key(key),
+        Event::Mouse(m) => app.handle_mouse(m),
         _ => continue,
       };
 
@@ -491,6 +580,22 @@ pub fn run(root: PathBuf) -> Res<()> {
       }
     }
   })
+}
+
+/// Clicks and the wheel go to dudl while it lives, instead of selecting text in the terminal.
+struct Mouse;
+
+impl Mouse {
+  fn capture() -> io::Result<Self> {
+    execute!(io::stdout(), EnableMouseCapture)?;
+    Ok(Self)
+  }
+}
+
+impl Drop for Mouse {
+  fn drop(&mut self) {
+    _ = execute!(io::stdout(), DisableMouseCapture);
+  }
 }
 
 // MARK: Helpers
@@ -710,6 +815,11 @@ mod tests {
     kids.iter().map(|&x| tree.nodes[x].name.to_string_lossy().into_owned()).collect()
   }
 
+  fn click(app: &mut App, kind: MouseEventKind, at: Position) -> Action {
+    let modifiers = KeyModifiers::NONE;
+    app.handle_mouse(MouseEvent { kind, column: at.x, row: at.y, modifiers })
+  }
+
   fn screen(app: &mut App, width: u16) -> String {
     let mut term = Terminal::new(TestBackend::new(width, 12)).unwrap();
     term.draw(|f| app.draw(f)).unwrap();
@@ -789,6 +899,48 @@ mod tests {
 
     let tree = a.scan.tree();
     assert_eq!((tree.nodes[0].size, tree.nodes[0].items), (before, 3));
+    fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn mouse_sorts_selects_opens_and_answers_the_dialog() {
+    let dir = tmp("mouse");
+    fs::create_dir(dir.join("big")).unwrap();
+    fs::write(dir.join("big/data"), vec![1; 200_000]).unwrap();
+    fs::write(dir.join("small"), b"x").unwrap();
+
+    let mut a = app(&dir);
+    let (left, wheel) = (MouseEventKind::Down(MouseButton::Left), MouseEventKind::ScrollDown);
+    screen(&mut a, 80);
+    let name = a.hits.heads.iter().find(|x| x.0 == Sort::Name).unwrap().1.as_position();
+    click(&mut a, left, name);
+    assert_eq!((a.sort, names(&mut a)), (Sort::Name, vec!["big".into(), "small".into()]));
+
+    let rows = a.hits.rows.as_position();
+    let small = Position { y: rows.y + 1, ..rows };
+    click(&mut a, left, small);
+    assert_eq!(a.scan.tree().nodes[a.sel].name, "small");
+    click(&mut a, left, Position { y: rows.y + 5, ..rows });
+    assert_eq!(a.scan.tree().nodes[a.sel].name, "small", "a click below the rows does nothing");
+
+    click(&mut a, left, rows);
+    let big = a.sel;
+    click(&mut a, left, rows);
+    assert_eq!(a.cur, big, "a click on the selected folder opens it");
+
+    press(&mut a, &[KeyCode::Left]);
+    click(&mut a, wheel, rows);
+    assert_eq!(a.scan.tree().nodes[a.sel].name, "small");
+
+    press(&mut a, &[KeyCode::Char('d')]);
+    screen(&mut a, 80);
+    let no = a.hits.no.as_position();
+    assert_eq!(click(&mut a, left, no), Action::None);
+    assert!(a.confirm.is_none());
+    press(&mut a, &[KeyCode::Char('d')]);
+    screen(&mut a, 80);
+    let yes = a.hits.yes.as_position();
+    assert_eq!(click(&mut a, left, yes), Action::Delete);
     fs::remove_dir_all(&dir).unwrap();
   }
 
