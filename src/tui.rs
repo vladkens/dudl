@@ -2,7 +2,6 @@
 //! Terminal UI: browse the tree by size while it is scanned, delete what takes space.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
 use std::ffi::CString;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
@@ -20,7 +19,7 @@ use ratatui::widgets::{
   ScrollbarState, Table,
 };
 
-use crate::scan::{NONE, Scan, Tree};
+use crate::scan::{NONE, Node, Scan, Tree};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -33,8 +32,10 @@ const TEXT: Color = Color::Reset;
 const KEY: Color = Color::Cyan;
 /// The selected row or button: one gray bar in the text color, faint and colored text included.
 const SELECTED: Style = Style::new().fg(TEXT).bg(Color::DarkGray).remove_modifier(Modifier::DIM);
-const HINTS: [(&str, &str); 5] =
-  [("space", "mark"), ("d", "delete"), ("s", "sort"), ("r", "rescan"), ("q", "quit")];
+const HINTS: &[(&str, &str)] = &[("d", "delete"), ("s", "sort"), ("r", "rescan"), ("q", "quit")];
+/// Columns after the margin: SIZE, %, ITEMS, NAME, one blank cell between them.
+const WIDTHS: [Constraint; 4] =
+  [Constraint::Length(6), Constraint::Length(5), Constraint::Length(7), Constraint::Fill(1)];
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -88,8 +89,8 @@ struct App {
   offset: usize,
   page: usize,
   sort: Sort,
-  marks: HashSet<usize>,
-  confirm: Option<Vec<usize>>,
+  /// The entry the delete dialog asks about.
+  confirm: Option<usize>,
   /// The dialog's Yes button is selected, not No.
   yes: bool,
   msg: Span<'static>,
@@ -104,26 +105,10 @@ struct App {
 impl App {
   fn new(root: PathBuf, scan: Arc<Scan>) -> Self {
     let disk = disk_space(&root);
-    let (marks, confirm, yes, msg, started, took) =
-      (HashSet::new(), None, true, Span::default(), Some(Instant::now()), None);
+    let (confirm, yes, msg, started, took) =
+      (None, true, Span::default(), Some(Instant::now()), None);
     let (cur, sel, top, offset, page, sort) = (0, NONE, true, 0, 10, Sort::Size);
-    Self {
-      root,
-      scan,
-      cur,
-      sel,
-      top,
-      offset,
-      page,
-      sort,
-      marks,
-      confirm,
-      yes,
-      msg,
-      disk,
-      started,
-      took,
-    }
+    Self { root, scan, cur, sel, top, offset, page, sort, confirm, yes, msg, disk, started, took }
   }
 
   /// Sorts the current folder, which the scan keeps changing, and keeps the selection in it.
@@ -133,8 +118,6 @@ impl App {
     if self.top || !kids.contains(&self.sel) {
       self.sel = kids.first().copied().unwrap_or(NONE);
     }
-
-    self.marks.retain(|x| kids.contains(x));
   }
 
   fn pos(&self, tree: &Tree) -> usize {
@@ -182,10 +165,7 @@ impl App {
       KeyCode::Home | KeyCode::Char('g') => self.select(&tree, 0),
       KeyCode::End | KeyCode::Char('G') => self.select(&tree, usize::MAX),
       KeyCode::Right | KeyCode::Enter | KeyCode::Char('l') => self.open(&mut tree),
-      KeyCode::Left | KeyCode::Backspace | KeyCode::Char('h') => self.back(&tree),
-      KeyCode::Esc if !self.marks.is_empty() => self.marks.clear(),
-      KeyCode::Esc => self.back(&tree),
-      KeyCode::Char(' ') => self.mark(&tree, pos),
+      KeyCode::Left | KeyCode::Backspace | KeyCode::Char('h') | KeyCode::Esc => self.back(&tree),
       KeyCode::Char('d') | KeyCode::Delete => self.ask_delete(&tree),
       KeyCode::Char('s') => self.sort = self.sort.next(),
       KeyCode::Char('r') => self.rescan(&mut tree),
@@ -212,7 +192,6 @@ impl App {
     }
 
     (self.cur, self.sel, self.top, self.offset) = (self.sel, NONE, true, 0);
-    self.marks.clear();
     self.refresh(tree);
   }
 
@@ -220,35 +199,17 @@ impl App {
     let parent = tree.nodes[self.cur].parent;
     if parent != NONE {
       (self.cur, self.sel, self.top) = (parent, self.cur, false);
-      self.marks.clear();
     }
-  }
-
-  fn mark(&mut self, tree: &Tree, pos: usize) {
-    if self.sel == NONE {
-      return;
-    }
-
-    if !self.marks.remove(&self.sel) {
-      self.marks.insert(self.sel);
-    }
-
-    self.select(tree, pos + 1);
   }
 
   fn ask_delete(&mut self, tree: &Tree) {
-    let picked =
-      |x: &usize| if self.marks.is_empty() { *x == self.sel } else { self.marks.contains(x) };
-    let kids = tree.nodes[self.cur].kids.iter().copied();
-    let targets: Vec<usize> = kids.filter(picked).filter(|&x| !tree.nodes[x].other_fs).collect();
-    if !targets.is_empty() {
-      (self.confirm, self.yes) = (Some(targets), true);
+    if tree.nodes.get(self.sel).is_some_and(|x| !x.other_fs) {
+      (self.confirm, self.yes) = (Some(self.sel), true);
     }
   }
 
   fn rescan(&mut self, tree: &mut Tree) {
     tree.clear(self.cur);
-    self.marks.clear();
     self.top = true;
     match self.scan.start(self.cur, tree.path(&self.root, self.cur)) {
       Ok(()) => _ = self.started.get_or_insert_with(Instant::now),
@@ -256,48 +217,35 @@ impl App {
     }
   }
 
-  fn delete(&mut self, targets: &[usize]) {
+  fn delete(&mut self, id: usize) {
     let scan = self.scan.clone();
-    let paths: Vec<PathBuf> = {
+    let (path, name, is_dir) = {
       let tree = scan.tree();
-      targets.iter().map(|&x| tree.path(&self.root, x)).collect()
+      (tree.path(&self.root, id), label(&tree.nodes[id]), tree.nodes[id].is_dir)
     };
 
-    // without the lock, so the scan goes on while a big folder is removed
-    let results: Vec<_> = paths
-      .iter()
-      .map(|x| if x.is_dir() { fs::remove_dir_all(x) } else { fs::remove_file(x) })
-      .collect();
-
+    // without the lock, so the scan goes on while a big folder is removed; a symlink goes itself
+    let res = if is_dir { fs::remove_dir_all(&path) } else { fs::remove_file(&path) };
     let mut tree = scan.tree();
-    let (mut freed, mut done, mut errs) = (0, 0, vec![]);
-    for ((&id, path), res) in targets.iter().zip(paths).zip(results) {
-      if let Err(e) = res {
-        errs.push(format!("{}: {e}", tree.nodes[id].name.to_string_lossy()));
+    match res {
+      Ok(()) => {
+        self.msg = faint(format!("Deleted {name}, freed {}", fmt_size(tree.nodes[id].size)));
+        tree.detach(id);
+      }
+      Err(e) => {
+        self.msg = warn(format!("Cannot delete {name}: {e}"));
 
         // a folder may be half deleted: scan what is left
-        if tree.nodes[id].is_dir {
+        if is_dir {
           tree.clear(id);
           if scan.start(id, path).is_ok() {
             self.started.get_or_insert_with(Instant::now);
           }
         }
-
-        continue;
       }
-
-      freed += tree.nodes[id].size;
-      done += 1;
-      tree.detach(id);
     }
 
-    self.marks.clear();
     self.disk = disk_space(&self.root);
-    self.msg = match errs.as_slice() {
-      [] => faint(format!("Deleted {done} {}, freed {}", plural(done, "item"), fmt_size(freed))),
-      [e] => warn(format!("Freed {}, failed {e}", fmt_size(freed))),
-      [e, ..] => warn(format!("Freed {}, failed {e} and {} more", fmt_size(freed), errs.len() - 1)),
-    };
   }
 
   // MARK: Drawing
@@ -339,7 +287,7 @@ impl App {
     };
 
     // the status gives way to the hints, with a dash between them: `╰─ status ─ hints ─╯`
-    let hints = hints(&HINTS);
+    let hints = hints(HINTS);
     let room = width.saturating_sub(9 + hints.iter().map(Span::width).sum::<usize>());
     let mut block = frame().title(left(vec![text(path), dim(info)])).title_bottom(right(hints));
     if room >= 8 && !status.content.is_empty() {
@@ -389,8 +337,8 @@ impl App {
       f.render_stateful_widget(bar, rows, &mut state);
     }
 
-    if let Some(targets) = &self.confirm {
-      draw_confirm(f, &tree, targets, self.yes);
+    if let Some(id) = self.confirm {
+      draw_confirm(f, &tree, &self.root, id, self.yes);
     }
   }
 
@@ -419,7 +367,6 @@ impl App {
       Span::styled(name, Style::new().fg(color).add_modifier(Modifier::BOLD))
     };
     let header = Row::new([
-      Cell::from(""),
       Cell::from(Line::from(head(Some(Sort::Size), "SIZE")).right_aligned()),
       Cell::from(Line::from(head(None, "%")).right_aligned()),
       Cell::from(Line::from(head(Some(Sort::Items), "ITEMS")).right_aligned()),
@@ -429,7 +376,6 @@ impl App {
     let total = cur.size.max(1) as f64;
     let rows = cur.kids.iter().skip(self.offset).take(area.height as usize).map(|&id| {
       let x = &tree.nodes[id];
-      let marked = self.marks.contains(&id);
       let share = x.size as f64 / total;
       let (size, pct) = match x.size {
         _ if x.other_fs => (dim("-"), dim("-")),
@@ -449,9 +395,6 @@ impl App {
         n => text(fmt_count(n)),
       };
 
-      let name = x.name.to_string_lossy();
-      let name = if x.is_dir { format!("{name}/") } else { name.into_owned() };
-      let name = Span::styled(name, if marked { Color::Yellow } else { TEXT });
       let target = match x.is_link {
         true => fs::read_link(tree.path(&self.root, id)).ok(),
         false => None,
@@ -465,67 +408,59 @@ impl App {
       };
 
       Row::new([
-        Cell::from(if marked { Span::styled("●", Color::Yellow) } else { Span::default() }),
         Cell::from(Line::from(size).right_aligned()),
         Cell::from(Line::from(pct).right_aligned()),
         Cell::from(Line::from(items).right_aligned()),
-        Cell::from(Line::from(vec![name, note])),
+        Cell::from(Line::from(vec![text(label(x)), note])),
       ])
     });
 
-    let widths = [
-      Constraint::Length(1),
-      Constraint::Length(6),
-      Constraint::Length(5),
-      Constraint::Length(7),
-      Constraint::Fill(1),
-    ];
-    f.render_widget(Table::new(rows, widths).header(header), area);
+    f.render_widget(Table::new(rows, WIDTHS).header(header), area);
   }
 }
 
-/// The dialog before a delete, as macmon's popups: what goes and its sizes, Yes and No buttons.
-fn draw_confirm(f: &mut Frame, tree: &Tree, targets: &[usize], yes: bool) {
-  let size: u64 = targets.iter().map(|&x| tree.nodes[x].size).sum();
-  let n = targets.len() as u64;
-  let w = 56.min(f.area().width.saturating_sub(4));
-  let room = (w as usize).saturating_sub(6);
-
-  let mut lines = vec![];
-  for &id in targets.iter().take(8) {
-    let x = &tree.nodes[id];
-    let size = fmt_size(x.size);
-    let name = x.name.to_string_lossy();
-    let name = if x.is_dir { format!("{name}/") } else { name.into_owned() };
-    let name = shorten(&name, room.saturating_sub(size.len() + 2));
-    let gap = " ".repeat(room.saturating_sub(name.chars().count() + size.len()));
-    lines.push(Line::from(vec![text(name), gap.into(), text(size)]));
-  }
-
-  if targets.len() > 8 {
-    lines.push(Line::from(dim(format!("… and {} more", targets.len() - 8))));
-  }
-
-  // the selected button a gray bar; the others with dim brackets, their letter a key
-  let button = |label: &'static str, on: bool| match on {
-    true => vec![Span::styled(format!("[ {label} ]"), SELECTED)],
-    false => vec![dim("[ "), key(&label[..1]), faint(&label[1..]), dim(" ]")],
+/// The dialog before a delete, as macmon's popups: the entry, its path and size, Yes and No
+/// buttons.
+fn draw_confirm(f: &mut Frame, tree: &Tree, root: &Path, id: usize, yes: bool) {
+  let x = &tree.nodes[id];
+  let size = fmt_size(x.size);
+  let w = 60.min(f.area().width.saturating_sub(4));
+  let room = usize::from(w).saturating_sub(6);
+  let what = match x.is_dir {
+    true => {
+      format!("{} {} inside, this cannot be undone", fmt_count(x.items), plural(x.items, "item"))
+    }
+    false => "This cannot be undone".into(),
   };
-  let mut buttons = button("Yes", yes);
-  buttons.push("   ".into());
-  buttons.extend(button("No", !yes));
-  lines.extend([Line::from(""), Line::from(dim("This cannot be undone.")), Line::from("")]);
-  lines.push(Line::from(buttons).centered());
 
-  let title = format!("Delete {n} {}?", plural(n, "item"));
+  let lines =
+    vec![Line::from(text(shorten(&tilde(&tree.path(root, id)), room))), Line::from(dim(what))];
+
+  // `─ Delete ` and `? ` on the left, ` size ─` on the right, a dash between, the corners
+  let name = shorten_end(&label(x), usize::from(w).saturating_sub(16 + size.len()));
   let block = frame()
-    .title(left(vec![heading(title)]))
-    .title(right(vec![text(fmt_size(size))]))
+    .title(left(vec![heading(format!("Delete {name}?"))]))
+    .title(right(vec![text(size)]))
     .padding(Padding::new(2, 2, 1, 1));
-  let h = (lines.len() as u16 + 4).min(f.area().height);
-  let area = centered(f.area(), w, h);
+  let area = centered(f.area(), w, 8.min(f.area().height));
+  let inner = block.inner(area);
   f.render_widget(Clear, area);
-  f.render_widget(Paragraph::new(lines).block(block), area);
+  f.render_widget(block, area);
+  f.render_widget(Paragraph::new(lines), inner);
+
+  // centred below a blank row; the selected button a gray bar, the others with dim brackets and
+  // their letter a key
+  let y = inner.y + 3;
+  let mut at = inner.x + inner.width.saturating_sub(16) / 2;
+  for (label, on) in [("Yes", yes), ("No", !yes)] {
+    let line = match on {
+      true => Line::from(Span::styled(format!("[ {label} ]"), SELECTED)),
+      false => Line::from(vec![dim("[ "), key(&label[..1]), faint(&label[1..]), dim(" ]")]),
+    };
+
+    f.render_widget(line, Rect::new(at, y, label.len() as u16 + 4, 1).intersection(inner));
+    at += label.len() as u16 + 7;
+  }
 }
 
 pub fn run(root: PathBuf) -> Res<()> {
@@ -539,19 +474,19 @@ pub fn run(root: PathBuf) -> Res<()> {
         continue;
       }
 
-      let Event::Key(key) = event::read()? else { continue };
-      if key.kind != KeyEventKind::Press {
-        continue;
-      }
+      let action = match event::read()? {
+        Event::Key(key) if key.kind == KeyEventKind::Press => app.handle_key(key),
+        _ => continue,
+      };
 
-      match app.handle_key(key) {
+      match action {
         Action::None => {}
         Action::Quit => return Ok(()),
         Action::Delete => {
-          let targets = app.confirm.take().unwrap_or_default();
+          let Some(id) = app.confirm.take() else { continue };
           app.msg = faint("Deleting…");
           term.draw(|f| app.draw(f))?;
-          app.delete(&targets);
+          app.delete(id);
         }
       }
     }
@@ -693,6 +628,12 @@ fn disk_space(path: &Path) -> Option<(u64, u64)> {
   Some((st.f_bavail as u64 * unit, st.f_blocks as u64 * unit))
 }
 
+/// The name of an entry, a folder with `/` after it.
+fn label(x: &Node) -> String {
+  let name = x.name.to_string_lossy();
+  if x.is_dir { format!("{name}/") } else { name.into_owned() }
+}
+
 fn tilde(path: &Path) -> String {
   let home = std::env::var_os("HOME").map(PathBuf::from);
   match home.as_deref().and_then(|x| path.strip_prefix(x).ok()) {
@@ -819,40 +760,35 @@ mod tests {
     assert!(dir.join("junk").exists());
 
     assert_eq!(press(&mut a, &[KeyCode::Char('d'), KeyCode::Char('y')]), Action::Delete);
-    let targets = a.confirm.take().unwrap();
-    a.delete(&targets);
+    let id = a.confirm.take().unwrap();
+    a.delete(id);
     assert!(!dir.join("junk").exists());
     assert_eq!(names(&mut a), ["keep"]);
 
     let tree = a.scan.tree();
     assert_eq!(tree.nodes[0].items, 1);
     assert!(tree.nodes[0].size + 200_000 <= before);
-    assert!(a.msg.content.starts_with("Deleted 1 item, freed"));
+    assert!(a.msg.content.starts_with("Deleted junk/, freed"));
     fs::remove_dir_all(&dir).unwrap();
   }
 
   #[test]
-  fn deletes_marked_entries_inside_a_folder() {
-    let dir = tmp("marks");
-    fs::create_dir(dir.join("sub")).unwrap();
-    for (name, len) in [("a", 300_000), ("b", 200_000), ("c", 100_000)] {
-      fs::write(dir.join("sub").join(name), vec![1; len]).unwrap();
-    }
+  fn deletes_inside_a_folder_and_a_symlink_not_its_target() {
+    let dir = tmp("inside");
+    fs::create_dir_all(dir.join("sub/kept")).unwrap();
+    fs::write(dir.join("sub/kept/data"), vec![1; 300_000]).unwrap();
+    std::os::unix::fs::symlink(dir.join("sub/kept"), dir.join("sub/link")).unwrap();
 
     let mut a = app(&dir);
     let before = a.scan.tree().nodes[0].size;
-    press(&mut a, &[KeyCode::Enter, KeyCode::Char(' '), KeyCode::Char(' ')]);
-    assert_eq!(a.marks.len(), 2);
-
-    press(&mut a, &[KeyCode::Char('d'), KeyCode::Enter]);
-    let targets = a.confirm.take().unwrap();
-    a.delete(&targets);
-    assert_eq!(names(&mut a), ["c"]);
-    assert!(a.marks.is_empty());
+    press(&mut a, &[KeyCode::Enter, KeyCode::Down, KeyCode::Char('d'), KeyCode::Enter]);
+    let id = a.confirm.take().unwrap();
+    a.delete(id);
+    assert_eq!(names(&mut a), ["kept"]);
+    assert!(dir.join("sub/kept/data").exists());
 
     let tree = a.scan.tree();
-    assert!(before - tree.nodes[0].size >= 500_000);
-    assert_eq!(tree.nodes[0].items, 2);
+    assert_eq!((tree.nodes[0].size, tree.nodes[0].items), (before, 3));
     fs::remove_dir_all(&dir).unwrap();
   }
 
@@ -889,16 +825,18 @@ mod tests {
     assert!(shown.contains("SIZE ↓     %   ITEMS NAME"), "{shown}");
     assert!(shown.contains(&format!("dudl v{} ─╮", env!("CARGO_PKG_VERSION"))), "{shown}");
     assert!(shown.contains(" free · scan 0."), "{shown}");
-    assert!(shown.contains("mark | delete | sort | rescan | quit ─╯"), "{shown}");
+    assert!(shown.contains("delete | sort | rescan | quit ─╯"), "{shown}");
 
     // the status gives way to the hints
-    a.msg = text("Deleted 12 items, freed 1.5G");
-    let shown = screen(&mut a, 62);
-    assert!(shown.contains("╰─ Deleted 12… ─ space mark | delete"), "{shown}");
+    a.msg = text("Deleted node_modules/, freed 1.5G");
+    let room = hints(HINTS).iter().map(Span::width).sum::<usize>() + 9 + 11;
+    let shown = screen(&mut a, room as u16);
+    assert!(shown.contains("╰─ Deleted no… ─ "), "{shown}");
 
     press(&mut a, &[KeyCode::Char('d')]);
     let shown = screen(&mut a, 160);
-    assert!(shown.contains("─ Delete 1 item? ─"), "{shown}");
+    assert!(shown.contains("─ Delete folder/? ─"), "{shown}");
+    assert!(shown.contains("1 item inside, this cannot be undone"), "{shown}");
     assert!(shown.contains("[ Yes ]   [ No ]"), "{shown}");
     fs::remove_dir_all(&dir).unwrap();
   }

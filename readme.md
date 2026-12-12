@@ -14,7 +14,7 @@ Scans PATH (the current folder by default) without leaving its filesystem and li
 
 - `↑↓` or `j` `k` move, `g` `G` jump to the first or last entry
 - `→` `l` `Enter` open a folder, `←` `h` `Backspace` go back
-- `space` mark, `d` delete the marked entries or the selected one after you press `y`
+- `d` delete the selected entry after a confirmation
 - `s` sort by size, name or item count, `r` rescan the folder, `q` quit
 
 Sizes are allocated space, as `du` counts it: a hard-linked file counts once, a symlink shows where it points and is not followed. On macOS, give the terminal Full Disk Access to read every folder.

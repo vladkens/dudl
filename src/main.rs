@@ -16,11 +16,10 @@ Scans PATH (the current folder by default) without leaving its filesystem
 and lists what is inside, biggest first.
 
 Keys:
-  ↑↓ j k     move              space   mark
-  → l Enter  open folder       d       delete marked or selected
-  ← h Bksp   back              s       sort by size, name, items
-  g G        first, last       r       rescan this folder
-  q          quit
+  ↑↓ j k     move              d       delete, after a confirmation
+  → l Enter  open folder       s       sort by size, name, items
+  ← h Bksp   back              r       rescan this folder
+  g G        first, last       q       quit
 
 Options:
   -h, --help     Print help
