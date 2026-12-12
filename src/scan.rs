@@ -25,6 +25,11 @@ pub struct Node {
   pub items: u64,
   pub parent: usize,
   pub kids: Vec<usize>,
+  /// Type and permission bits, as `st_mode`.
+  pub mode: u16,
+  pub uid: u32,
+  /// Modification time, in seconds since the epoch.
+  pub mtime: i64,
   pub is_dir: bool,
   /// A symlink, not followed.
   pub is_link: bool,
@@ -155,14 +160,17 @@ pub struct Scan {
 impl Scan {
   /// Starts scanning `root` in the background.
   pub fn new(root: &Path) -> io::Result<Arc<Self>> {
-    let own = fs::symlink_metadata(root)?.blocks() * 512;
+    let meta = fs::symlink_metadata(root)?;
     let name = root.as_os_str().to_os_string();
     let node = Node {
       name,
-      size: own,
+      size: meta.blocks() * 512,
       items: 0,
       parent: NONE,
       kids: vec![],
+      mode: meta.mode() as u16,
+      uid: meta.uid(),
+      mtime: meta.mtime(),
       is_dir: true,
       is_link: false,
       err: false,
@@ -273,11 +281,23 @@ impl Job {
       let other_fs = x.is_dir
         && (x.mount || !self.devs.contains(&x.dev) || self.skip.contains(&path.join(&x.name)));
 
-      let size = if other_fs { 0 } else { x.size };
       let key = (!x.is_dir && x.links > 1).then_some((x.dev, x.ino));
-      let (name, is_dir, is_link) = (x.name, x.is_dir, x.is_link);
-      let (items, kids, err, epoch) = (0, vec![], false, 0);
-      (Node { name, size, items, parent: NONE, kids, is_dir, is_link, err, other_fs, epoch }, key)
+      let node = Node {
+        name: x.name,
+        size: if other_fs { 0 } else { x.size },
+        items: 0,
+        parent: NONE,
+        kids: vec![],
+        mode: x.mode,
+        uid: x.uid,
+        mtime: x.mtime,
+        is_dir: x.is_dir,
+        is_link: x.is_link,
+        err: false,
+        other_fs,
+        epoch: 0,
+      };
+      (node, key)
     });
 
     Ok(nodes.collect())
@@ -312,6 +332,9 @@ struct Entry {
   links: u64,
   /// Allocated bytes.
   size: u64,
+  mode: u16,
+  uid: u32,
+  mtime: i64,
   /// A folder another filesystem is mounted on.
   mount: bool,
 }
@@ -330,6 +353,9 @@ fn read_dir(path: &Path) -> io::Result<Vec<Entry>> {
       ino: meta.ino(),
       links: meta.nlink(),
       size: meta.blocks() * 512,
+      mode: meta.mode() as u16,
+      uid: meta.uid(),
+      mtime: meta.mtime(),
       mount: false,
     });
   }
@@ -373,6 +399,9 @@ fn read_dir(path: &Path) -> io::Result<Vec<Entry>> {
       | libc::ATTR_CMN_NAME
       | libc::ATTR_CMN_DEVID
       | libc::ATTR_CMN_OBJTYPE
+      | libc::ATTR_CMN_MODTIME
+      | libc::ATTR_CMN_OWNERID
+      | libc::ATTR_CMN_ACCESSMASK
       | libc::ATTR_CMN_FILEID,
     volattr: 0,
     dirattr: libc::ATTR_DIR_MOUNTSTATUS | libc::ATTR_DIR_ALLOCSIZE,
@@ -422,6 +451,9 @@ fn read_dir(path: &Path) -> io::Result<Vec<Entry>> {
           ino: 0,
           links: 1,
           size: 0,
+          mode: 0,
+          uid: 0,
+          mtime: 0,
           mount: false,
         };
         if cmn & libc::ATTR_CMN_NAME != 0 {
@@ -439,6 +471,19 @@ fn read_dir(path: &Path) -> io::Result<Vec<Entry>> {
         if cmn & libc::ATTR_CMN_OBJTYPE != 0 {
           let kind = u32::from_ne_bytes(take(buf, next(4)));
           (e.is_dir, e.is_link) = (kind == VDIR, kind == VLNK);
+        }
+
+        // a timespec: seconds, then nanoseconds
+        if cmn & libc::ATTR_CMN_MODTIME != 0 {
+          e.mtime = i64::from_ne_bytes(take(buf, next(16)));
+        }
+
+        if cmn & libc::ATTR_CMN_OWNERID != 0 {
+          e.uid = u32::from_ne_bytes(take(buf, next(4)));
+        }
+
+        if cmn & libc::ATTR_CMN_ACCESSMASK != 0 {
+          e.mode = u32::from_ne_bytes(take(buf, next(4))) as u16;
         }
 
         if cmn & libc::ATTR_CMN_FILEID != 0 {
@@ -551,6 +596,28 @@ pub(crate) mod tests {
     assert_eq!(files, blocks(&dir.join("big")) + blocks(&dir.join("sym")));
     assert!(find(&tree, 0, "sym").is_link && !find(&tree, 0, "big").is_link);
     assert_eq!(tree.nodes[0].items, 3);
+    fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn reads_modes_owners_and_times() {
+    let dir = tmp("attrs");
+    fs::create_dir(dir.join("dir")).unwrap();
+    fs::write(dir.join("setuid"), b"x").unwrap();
+    fs::set_permissions(dir.join("setuid"), fs::Permissions::from_mode(0o4755)).unwrap();
+    let f = fs::File::options().write(true).open(dir.join("setuid")).unwrap();
+    f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000)).unwrap();
+    std::os::unix::fs::symlink("dir", dir.join("sym")).unwrap();
+
+    let sc = scan(&dir);
+    let tree = sc.tree();
+    for name in ["dir", "setuid", "sym"] {
+      let (x, meta) = (find(&tree, 0, name), fs::symlink_metadata(dir.join(name)).unwrap());
+      let want = (meta.mode() as u16, meta.uid(), meta.mtime());
+      assert_eq!((x.mode, x.uid, x.mtime), want, "{name}");
+    }
+
+    assert_eq!(find(&tree, 0, "setuid").mtime, 1_000_000_000);
     fs::remove_dir_all(&dir).unwrap();
   }
 

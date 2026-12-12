@@ -2,13 +2,14 @@
 //! Terminal UI: browse the tree by size while it is scanned, delete what takes space.
 
 use std::borrow::Cow;
-use std::ffi::CString;
+use std::collections::HashMap;
+use std::ffi::{CStr, CString};
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{fs, thread};
 
 use ratatui::Frame;
@@ -44,9 +45,17 @@ const HINTS: &[(&str, &str)] = if cfg!(target_os = "macos") {
 } else {
   &[("c", "copy"), ("d", "delete"), ("s", "sort"), ("r", "rescan"), ("q", "quit")]
 };
-/// Columns after the margin: SIZE, %, ITEMS, NAME, one blank cell between them.
-const WIDTHS: [Constraint; 4] =
-  [Constraint::Length(6), Constraint::Length(5), Constraint::Length(7), Constraint::Fill(1)];
+/// Columns after the margin: SIZE, %, ITEMS, then `ATTRS`, then NAME in the rest, one blank cell
+/// between them.
+const WIDTHS: [u16; 3] = [6, 5, 7];
+/// What `ls -l` shows, with the widths; OWNER widens to the longest name in the folder.
+const ATTRS: [(&str, u16); 3] = [("PERMS", 10), ("OWNER", 5), ("MODIFIED", 12)];
+/// Cells NAME keeps on a narrow terminal: `ATTRS` give way first, from the left.
+const NAME: u16 = 30;
+/// Half a Gregorian year: an older date shows its year, as GNU ls does.
+const SIX_MONTHS: i64 = 31_556_952 / 2;
+const MONTHS: [&str; 12] =
+  ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 /// Rows the selection moves for one step of the wheel.
 const WHEEL: usize = 3;
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
@@ -125,6 +134,8 @@ struct App {
   /// How long the last scan took.
   took: Option<Duration>,
   hits: Hits,
+  /// User names by uid, looked up once each.
+  owners: HashMap<u32, String>,
 }
 
 impl App {
@@ -132,8 +143,8 @@ impl App {
     let disk = disk_space(&root);
     let (confirm, yes, msg, started, took) =
       (None, true, Span::default(), Some(Instant::now()), None);
-    let (cur, sel, top, offset, page, sort, hits) =
-      (0, NONE, true, 0, 10, Sort::Size, Hits::default());
+    let (cur, sel, top, offset, page, sort, hits, owners) =
+      (0, NONE, true, 0, 10, Sort::Size, Hits::default(), HashMap::new());
     Self {
       root,
       scan,
@@ -150,6 +161,7 @@ impl App {
       started,
       took,
       hits,
+      owners,
     }
   }
 
@@ -460,6 +472,18 @@ impl App {
       return;
     }
 
+    let mut attrs = ATTRS;
+    for &k in &cur.kids {
+      let uid = tree.nodes[k].uid;
+      let name = self.owners.entry(uid).or_insert_with(|| user_name(uid));
+      attrs[1].1 = attrs[1].1.max(name.chars().count() as u16);
+    }
+
+    let rest = area.width.saturating_sub(WIDTHS.iter().map(|w| w + 1).sum::<u16>() + NAME);
+    let room = |x: &[(&str, u16)]| x.iter().map(|x| x.1 + 1).sum::<u16>();
+    let skip = (0..3).find(|&i| room(&attrs[i..]) <= rest).unwrap_or(3);
+    let attrs = &attrs[skip..];
+
     // bold; the sorted column in the text color with its order, the others dim
     let head = |x: Option<Sort>, name: &str| {
       let (color, name) = match x {
@@ -470,13 +494,16 @@ impl App {
 
       Span::styled(name, Style::new().fg(color).add_modifier(Modifier::BOLD))
     };
-    let header = Row::new([
+
+    let mut header = vec![
       Cell::from(Line::from(head(Some(Sort::Size), "SIZE")).right_aligned()),
       Cell::from(Line::from(head(None, "%")).right_aligned()),
       Cell::from(Line::from(head(Some(Sort::Items), "ITEMS")).right_aligned()),
-      Cell::from(head(Some(Sort::Name), "NAME")),
-    ]);
+    ];
+    header.extend(attrs.iter().map(|x| Cell::from(head(None, x.0))));
+    header.push(Cell::from(head(Some(Sort::Name), "NAME")));
 
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |x| x.as_secs() as i64);
     let total = cur.size.max(1) as f64;
     let rows = cur.kids.iter().skip(self.offset).take(area.height as usize).map(|&id| {
       let x = &tree.nodes[id];
@@ -511,18 +538,24 @@ impl App {
         _ => Span::default(),
       };
 
-      Row::new([
+      let ls = [fmt_mode(x.mode), self.owners[&x.uid].clone(), fmt_date(x.mtime, now)];
+      let mut cells = vec![
         Cell::from(Line::from(size).right_aligned()),
         Cell::from(Line::from(pct).right_aligned()),
         Cell::from(Line::from(items).right_aligned()),
-        Cell::from(Line::from(vec![text(label(x)), note])),
-      ])
+      ];
+      cells.extend(ls.into_iter().skip(skip).map(|x| Cell::from(dim(x))));
+      cells.push(Cell::from(Line::from(vec![text(label(x)), note])));
+      Row::new(cells)
     });
 
-    let cols = Layout::horizontal(WIDTHS).spacing(1).split(Rect { height: 1, ..area });
-    let sorts = [Sort::Size, Sort::Size, Sort::Items, Sort::Name];
-    self.hits.heads = sorts.into_iter().zip(cols.iter().copied()).collect();
-    f.render_widget(Table::new(rows, WIDTHS).header(header), area);
+    let widths = WIDTHS.iter().chain(attrs.iter().map(|x| &x.1)).map(|&w| Constraint::Length(w));
+    let widths: Vec<_> = widths.chain([Constraint::Fill(1)]).collect();
+    let cols = Layout::horizontal(&widths).spacing(1).split(Rect { height: 1, ..area });
+    let name = (Sort::Name, cols[cols.len() - 1]);
+    self.hits.heads =
+      vec![(Sort::Size, cols[0]), (Sort::Size, cols[1]), (Sort::Items, cols[2]), name];
+    f.render_widget(Table::new(rows, widths).header(Row::new(header)), area);
   }
 }
 
@@ -808,6 +841,22 @@ fn disk_space(path: &Path) -> Option<(u64, u64)> {
   Some((st.f_bavail as u64 * unit, st.f_blocks as u64 * unit))
 }
 
+/// The name of user `uid`, or the number when it has none.
+fn user_name(uid: u32) -> String {
+  let mut buf = vec![0; 16 * 1024];
+  // SAFETY: passwd is plain data, all zeros is a valid value
+  let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
+  let mut found = std::ptr::null_mut();
+  // SAFETY: the pointers are valid for the call and `buf.len()` is the size of `buf`
+  let rc = unsafe { libc::getpwuid_r(uid, &mut pw, buf.as_mut_ptr(), buf.len(), &mut found) };
+  if rc != 0 || found.is_null() {
+    return uid.to_string();
+  }
+
+  // SAFETY: on success the name is a NUL-terminated string in `buf`
+  unsafe { CStr::from_ptr(pw.pw_name) }.to_string_lossy().into_owned()
+}
+
 /// The name of an entry, a folder with `/` after it.
 fn label(x: &Node) -> String {
   let name = x.name.to_string_lossy();
@@ -861,8 +910,56 @@ fn fmt_count(n: u64) -> String {
   }
 }
 
+/// Type and permissions as `ls -l` shows them: `drwxr-xr-x`, `lrwxr-xr-x`; setuid, setgid and
+/// sticky turn the x into `s` or `t`, or `S` or `T` without it.
+fn fmt_mode(mode: u16) -> String {
+  let mode = mode as libc::mode_t;
+  let kind = match mode & libc::S_IFMT {
+    libc::S_IFDIR => 'd',
+    libc::S_IFLNK => 'l',
+    libc::S_IFCHR => 'c',
+    libc::S_IFBLK => 'b',
+    libc::S_IFIFO => 'p',
+    libc::S_IFSOCK => 's',
+    _ => '-',
+  };
+
+  let mut out = String::from(kind);
+  for (shift, bit, on) in
+    [(6, libc::S_ISUID, 's'), (3, libc::S_ISGID, 's'), (0, libc::S_ISVTX, 't')]
+  {
+    let rwx = mode >> shift;
+    out.push(if rwx & 4 != 0 { 'r' } else { '-' });
+    out.push(if rwx & 2 != 0 { 'w' } else { '-' });
+    out.push(match (rwx & 1 != 0, mode & bit != 0) {
+      (true, true) => on,
+      (false, true) => on.to_ascii_uppercase(),
+      (true, false) => 'x',
+      (false, false) => '-',
+    });
+  }
+
+  out
+}
+
+/// Modification time `t` in local time as `ls -l` shows it: `Dec 13 01:13` within the six months
+/// before `now`, `Dec 13  2025` otherwise.
+fn fmt_date(t: i64, now: i64) -> String {
+  // SAFETY: tm is plain data, all zeros is a valid value
+  let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+  // SAFETY: both pointers are valid for the call
+  unsafe { libc::localtime_r(&t, &mut tm) };
+  let (mon, day) = (MONTHS[tm.tm_mon as usize], tm.tm_mday);
+  match now - t {
+    0..SIX_MONTHS => format!("{mon} {day:>2} {:02}:{:02}", tm.tm_hour, tm.tm_min),
+    _ => format!("{mon} {day:>2}  {}", tm.tm_year + 1900),
+  }
+}
+
 #[cfg(test)]
 mod tests {
+  use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
   use ratatui::Terminal;
   use ratatui::backend::TestBackend;
 
@@ -1070,7 +1167,7 @@ mod tests {
     let shown = screen(&mut a, 160);
     assert!(shown.contains("folder/"), "{shown}");
     assert!(shown.contains("link → folder/data"), "{shown}");
-    assert!(shown.contains("SIZE ↓     %   ITEMS NAME"), "{shown}");
+    assert!(shown.contains("SIZE ↓     %   ITEMS PERMS      OWNER"), "{shown}");
     assert!(shown.contains(&format!("dudl v{} ─╮", env!("CARGO_PKG_VERSION"))), "{shown}");
     assert!(shown.contains(" free · scan 0."), "{shown}");
     assert!(shown.contains("copy | delete | sort | rescan | quit ─╯"), "{shown}");
@@ -1087,6 +1184,91 @@ mod tests {
     assert!(shown.contains("1 item inside, this cannot be undone"), "{shown}");
     assert!(shown.contains("[ Yes ]   [ No ]"), "{shown}");
     fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn shows_attributes_like_ls_and_gives_them_way_when_narrow() {
+    let dir = tmp("attrs");
+    fs::create_dir(dir.join("folder")).unwrap();
+    fs::set_permissions(dir.join("folder"), fs::Permissions::from_mode(0o755)).unwrap();
+    let mtime = fs::metadata(dir.join("folder")).unwrap().mtime();
+
+    let mut a = app(&dir);
+    // SAFETY: geteuid takes nothing and cannot fail
+    let me = user_name(unsafe { libc::geteuid() });
+    let w = me.chars().count().max(5);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+    let (owner, date) = (format!("{:w$} ", "OWNER"), fmt_date(mtime, now));
+    let (me, perms) = (format!("{me:w$} "), "drwxr-xr-x ");
+
+    // 4 cells of borders and margins, 21 of SIZE % ITEMS, 30 kept for NAME
+    let cases = [
+      (80 + w, format!("ITEMS PERMS      {owner}MODIFIED     NAME"), format!("{perms}{me}{date}")),
+      (79 + w, format!("ITEMS {owner}MODIFIED     NAME"), format!("0 {me}{date}")),
+      (68 + w, "ITEMS MODIFIED     NAME".into(), format!("0 {date}")),
+      (67, "ITEMS NAME".into(), "0".into()),
+    ];
+    for (width, head, row) in cases {
+      let shown = screen(&mut a, width as u16);
+      let lines: Vec<String> =
+        shown.chars().collect::<Vec<_>>().chunks(width).map(String::from_iter).collect();
+      assert!(lines[1].contains(&head), "{width}: {}", lines[1]);
+      assert!(lines[2].contains(&format!(" {row} folder/ ")), "{width}: {}", lines[2]);
+
+      let cell = |r: Rect| {
+        lines[r.y as usize].chars().skip(r.x.into()).take(r.width.into()).collect::<String>()
+      };
+      let heads: Vec<_> = a.hits.heads.iter().map(|x| cell(x.1).trim().to_string()).collect();
+      assert_eq!(heads, ["SIZE ↓", "%", "ITEMS", "NAME"], "{width}");
+    }
+
+    fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn formats_modes_like_ls() {
+    let modes = [
+      (0o040755, "drwxr-xr-x"),
+      (0o120755, "lrwxr-xr-x"),
+      (0o100644, "-rw-r--r--"),
+      (0o041777, "drwxrwxrwt"),
+      (0o041770, "drwxrwx--T"),
+      (0o104755, "-rwsr-xr-x"),
+      (0o106644, "-rwSr-Sr--"),
+      (0o102711, "-rwx--s--x"),
+      (0o010600, "prw-------"),
+    ];
+    for (mode, want) in modes {
+      assert_eq!(fmt_mode(mode), want, "{mode:o}");
+    }
+  }
+
+  #[test]
+  fn formats_dates_like_ls() {
+    // from a local time, so the test holds in any time zone
+    let local = |year, mon, day, hour, min| {
+      // SAFETY: tm is plain data, all zeros is a valid value
+      let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+      (tm.tm_year, tm.tm_mon, tm.tm_mday, tm.tm_hour, tm.tm_min) =
+        (year - 1900, mon - 1, day, hour, min);
+      tm.tm_isdst = -1;
+      // SAFETY: `tm` is a valid place to read and write
+      unsafe { libc::mktime(&mut tm) }
+    };
+
+    let t = local(2025, 12, 13, 1, 13);
+    let dates = [
+      (t, t, "Dec 13 01:13"),
+      (t, t + SIX_MONTHS - 1, "Dec 13 01:13"),
+      (t, t + SIX_MONTHS, "Dec 13  2025"),
+      // in the future
+      (t, t - 60, "Dec 13  2025"),
+      (local(2025, 12, 3, 9, 5), t, "Dec  3 09:05"),
+      (local(2020, 3, 3, 9, 5), t, "Mar  3  2020"),
+    ];
+    for (x, now, want) in dates {
+      assert_eq!(fmt_date(x, now), want, "{}", now - x);
+    }
   }
 
   #[test]
