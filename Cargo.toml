@@ -1,0 +1,17 @@
+[package]
+name = "dudl"
+version = "0.1.0"
+edition = "2024"
+description = "Disk usage, deep look: find what takes space on macOS and Linux and delete it, in a terminal UI."
+authors = ["vladkens"]
+license = "MIT"
+repository = "https://github.com/vladkens/dudl"
+
+[profile.release]
+debug = "line-tables-only"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
