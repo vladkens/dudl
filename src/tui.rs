@@ -452,9 +452,15 @@ impl App {
       let name = x.name.to_string_lossy();
       let name = if x.is_dir { format!("{name}/") } else { name.into_owned() };
       let name = Span::styled(name, if marked { Color::Yellow } else { TEXT });
-      let note = match (x.other_fs, x.err) {
-        (true, _) => dim("  other filesystem"),
-        (_, true) => warn("  no access"),
+      let target = match x.is_link {
+        true => fs::read_link(tree.path(&self.root, id)).ok(),
+        false => None,
+      };
+
+      let note = match (x.other_fs, x.err, target) {
+        (true, ..) => dim("  other filesystem"),
+        (_, true, _) => warn("  no access"),
+        (.., Some(target)) => dim(format!(" → {}", tilde(&target))),
         _ => Span::default(),
       };
 
@@ -874,10 +880,12 @@ mod tests {
     let dir = tmp("draw");
     fs::create_dir(dir.join("folder")).unwrap();
     fs::write(dir.join("folder/data"), vec![1; 100_000]).unwrap();
+    std::os::unix::fs::symlink("folder/data", dir.join("link")).unwrap();
 
     let mut a = app(&dir);
     let shown = screen(&mut a, 160);
     assert!(shown.contains("folder/"), "{shown}");
+    assert!(shown.contains("link → folder/data"), "{shown}");
     assert!(shown.contains("SIZE ↓     %   ITEMS NAME"), "{shown}");
     assert!(shown.contains(&format!("dudl v{} ─╮", env!("CARGO_PKG_VERSION"))), "{shown}");
     assert!(shown.contains(" free · scan 0."), "{shown}");

@@ -23,6 +23,8 @@ pub struct Node {
   pub parent: usize,
   pub kids: Vec<usize>,
   pub is_dir: bool,
+  /// A symlink, not followed.
+  pub is_link: bool,
   /// A folder that could not be read.
   pub err: bool,
   /// A folder on another filesystem, not scanned.
@@ -97,6 +99,7 @@ impl Scan {
       parent: NONE,
       kids: vec![],
       is_dir: true,
+      is_link: false,
       err: false,
       other_fs: false,
     };
@@ -200,8 +203,9 @@ impl Job {
         || x.links < 2
         || self.seen.lock().unwrap_or_else(PoisonError::into_inner).insert((x.dev, x.ino));
       let size = if first && !other_fs { x.size } else { 0 };
-      let (name, is_dir) = (x.name, x.is_dir);
-      Node { name, size, items: 0, parent: NONE, kids: vec![], is_dir, err: false, other_fs }
+      let (name, is_dir, is_link) = (x.name, x.is_dir, x.is_link);
+      let (items, kids, err) = (0, vec![], false);
+      Node { name, size, items, parent: NONE, kids, is_dir, is_link, err, other_fs }
     });
 
     Ok(nodes.collect())
@@ -212,6 +216,7 @@ impl Job {
 struct Entry {
   name: OsString,
   is_dir: bool,
+  is_link: bool,
   dev: u64,
   ino: u64,
   links: u64,
@@ -230,6 +235,7 @@ fn read_dir(path: &Path) -> io::Result<Vec<Entry>> {
     out.push(Entry {
       name: e.file_name(),
       is_dir: meta.is_dir(),
+      is_link: meta.file_type().is_symlink(),
       dev: meta.dev(),
       ino: meta.ino(),
       links: meta.nlink(),
@@ -253,6 +259,7 @@ fn read_dir(path: &Path) -> io::Result<Vec<Entry>> {
   // <sys/attr.h> and <sys/vnode.h>, not in libc
   const ATTR_CMN_ERROR: u32 = 0x2000_0000;
   const VDIR: u32 = 2;
+  const VLNK: u32 = 5;
 
   thread_local! {
     static BUF: RefCell<Vec<u8>> = RefCell::new(vec![0; 64 * 1024]);
@@ -320,6 +327,7 @@ fn read_dir(path: &Path) -> io::Result<Vec<Entry>> {
         let mut e = Entry {
           name: OsString::new(),
           is_dir: false,
+          is_link: false,
           dev: 0,
           ino: 0,
           links: 1,
@@ -339,7 +347,8 @@ fn read_dir(path: &Path) -> io::Result<Vec<Entry>> {
         }
 
         if cmn & libc::ATTR_CMN_OBJTYPE != 0 {
-          e.is_dir = u32::from_ne_bytes(take(buf, next(4))) == VDIR;
+          let kind = u32::from_ne_bytes(take(buf, next(4)));
+          (e.is_dir, e.is_link) = (kind == VDIR, kind == VLNK);
         }
 
         if cmn & libc::ATTR_CMN_FILEID != 0 {
@@ -449,6 +458,7 @@ pub(crate) mod tests {
     let tree = sc.tree();
     let files: u64 = tree.nodes[0].kids.iter().map(|&k| tree.nodes[k].size).sum();
     assert_eq!(files, blocks(&dir.join("big")) + blocks(&dir.join("sym")));
+    assert!(find(&tree, 0, "sym").is_link && !find(&tree, 0, "big").is_link);
     assert_eq!(tree.nodes[0].items, 3);
     fs::remove_dir_all(&dir).unwrap();
   }
