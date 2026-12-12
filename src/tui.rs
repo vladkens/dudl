@@ -1,0 +1,1124 @@
+// Copyright (c) vladkens | MIT License | https://github.com/vladkens/dudl
+//! Terminal UI: browse the tree by size while it is scanned, delete what takes space.
+
+use std::borrow::Cow;
+use std::ffi::CString;
+use std::io::{self, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use std::{fs, thread};
+
+use ratatui::Frame;
+use ratatui::crossterm::event::{
+  self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+  KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::crossterm::execute;
+use ratatui::layout::{Constraint, Flex, Layout, Margin, Position, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{
+  Block, BorderType, Cell, Clear, Padding, Paragraph, Row, Scrollbar, ScrollbarOrientation,
+  ScrollbarState, Table,
+};
+
+use crate::scan::{self, NONE, Node, Scan, Tree};
+
+type Res<T> = Result<T, Box<dyn std::error::Error>>;
+
+// the colors of macmon: the terminal's own palette, so dudl follows its theme
+const BORDER: Color = Color::DarkGray;
+/// Secondary text: totals, separators, zeros.
+const DIM: Color = Color::DarkGray;
+const TEXT: Color = Color::Reset;
+/// The key in a hint or a button; no value uses cyan.
+const KEY: Color = Color::Cyan;
+/// The selected row or button: one gray bar in the text color, faint and colored text included.
+const SELECTED: Style = Style::new().fg(TEXT).bg(Color::DarkGray).remove_modifier(Modifier::DIM);
+// Finder is macOS only
+const HINTS: &[(&str, &str)] = if cfg!(target_os = "macos") {
+  &[("e", "finder"), ("c", "copy"), ("d", "delete"), ("s", "sort"), ("r", "rescan"), ("q", "quit")]
+} else {
+  &[("c", "copy"), ("d", "delete"), ("s", "sort"), ("r", "rescan"), ("q", "quit")]
+};
+/// Columns after the margin: SIZE, %, ITEMS, NAME, one blank cell between them.
+const WIDTHS: [Constraint; 4] =
+  [Constraint::Length(6), Constraint::Length(5), Constraint::Length(7), Constraint::Fill(1)];
+/// Rows the selection moves for one step of the wheel.
+const WHEEL: usize = 3;
+const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Sort {
+  Size,
+  Name,
+  Items,
+}
+
+impl Sort {
+  fn next(self) -> Self {
+    match self {
+      Sort::Size => Sort::Name,
+      Sort::Name => Sort::Items,
+      Sort::Items => Sort::Size,
+    }
+  }
+
+  fn apply(self, tree: &mut Tree, id: usize) {
+    let mut kids = std::mem::take(&mut tree.nodes[id].kids);
+    let n = &tree.nodes;
+    match self {
+      Sort::Size => {
+        kids.sort_by(|&a, &b| n[b].size.cmp(&n[a].size).then_with(|| n[a].name.cmp(&n[b].name)))
+      }
+      Sort::Name => kids.sort_by_cached_key(|&k| n[k].name.to_string_lossy().to_lowercase()),
+      Sort::Items => {
+        kids.sort_by(|&a, &b| n[b].items.cmp(&n[a].items).then(n[b].size.cmp(&n[a].size)))
+      }
+    }
+
+    tree.nodes[id].kids = kids;
+  }
+}
+
+#[derive(Debug, PartialEq)]
+enum Action {
+  None,
+  Quit,
+  Delete,
+  Reveal(PathBuf),
+  Copy(PathBuf),
+}
+
+/// Where the last frame put what a click hits.
+#[derive(Default)]
+struct Hits {
+  heads: Vec<(Sort, Rect)>,
+  rows: Rect,
+  yes: Rect,
+  no: Rect,
+}
+
+struct App {
+  root: PathBuf,
+  scan: Arc<Scan>,
+  cur: usize,
+  /// Id of the selected entry, `NONE` in an empty folder.
+  sel: usize,
+  /// The selection stays on the first entry, whichever it becomes, until a move.
+  top: bool,
+  offset: usize,
+  page: usize,
+  sort: Sort,
+  /// The entry the delete dialog asks about.
+  confirm: Option<usize>,
+  /// The dialog's Yes button is selected, not No.
+  yes: bool,
+  msg: Span<'static>,
+  /// Free and total bytes of the filesystem.
+  disk: Option<(u64, u64)>,
+  /// When the running scan started.
+  started: Option<Instant>,
+  /// How long the last scan took.
+  took: Option<Duration>,
+  hits: Hits,
+}
+
+impl App {
+  fn new(root: PathBuf, scan: Arc<Scan>) -> Self {
+    let disk = disk_space(&root);
+    let (confirm, yes, msg, started, took) =
+      (None, true, Span::default(), Some(Instant::now()), None);
+    let (cur, sel, top, offset, page, sort, hits) =
+      (0, NONE, true, 0, 10, Sort::Size, Hits::default());
+    Self {
+      root,
+      scan,
+      cur,
+      sel,
+      top,
+      offset,
+      page,
+      sort,
+      confirm,
+      yes,
+      msg,
+      disk,
+      started,
+      took,
+      hits,
+    }
+  }
+
+  /// Sorts the current folder, which the scan keeps changing, and keeps the selection in it.
+  fn refresh(&mut self, tree: &mut Tree) {
+    self.sort.apply(tree, self.cur);
+    let kids = &tree.nodes[self.cur].kids;
+    if self.top || !kids.contains(&self.sel) {
+      self.sel = kids.first().copied().unwrap_or(NONE);
+    }
+  }
+
+  fn pos(&self, tree: &Tree) -> usize {
+    tree.nodes[self.cur].kids.iter().position(|&x| x == self.sel).unwrap_or(0)
+  }
+
+  /// The path of the selected entry, or of the current folder when it is empty.
+  fn target(&self, tree: &Tree) -> PathBuf {
+    tree.path(&self.root, if self.sel == NONE { self.cur } else { self.sel })
+  }
+
+  fn select(&mut self, tree: &Tree, pos: usize) {
+    self.top = false;
+    let kids = &tree.nodes[self.cur].kids;
+    self.sel = kids.get(pos.min(kids.len().saturating_sub(1))).copied().unwrap_or(NONE);
+  }
+
+  fn handle_key(&mut self, key: KeyEvent) -> Action {
+    let code = match key.code {
+      KeyCode::Char(c) => KeyCode::Char(latin(c)),
+      x => x,
+    };
+
+    if self.confirm.is_some() {
+      match code {
+        KeyCode::Char('y') => return Action::Delete,
+        KeyCode::Enter if self.yes => return Action::Delete,
+        KeyCode::Char('n' | 'q') | KeyCode::Esc | KeyCode::Enter => self.confirm = None,
+        KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab => self.yes = !self.yes,
+        KeyCode::Char('h' | 'l') => self.yes = !self.yes,
+        _ => {}
+      }
+
+      return Action::None;
+    }
+
+    let scan = self.scan.clone();
+    let mut tree = scan.tree();
+    self.refresh(&mut tree);
+    self.msg = Span::default();
+
+    let pos = self.pos(&tree);
+    match code {
+      KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => return Action::Quit,
+      KeyCode::Char('q') => return Action::Quit,
+      KeyCode::Up | KeyCode::Char('k') => self.select(&tree, pos.saturating_sub(1)),
+      KeyCode::Down | KeyCode::Char('j') => self.select(&tree, pos + 1),
+      KeyCode::PageUp => self.select(&tree, pos.saturating_sub(self.page)),
+      KeyCode::PageDown => self.select(&tree, pos + self.page),
+      KeyCode::Home | KeyCode::Char('g') => self.select(&tree, 0),
+      KeyCode::End | KeyCode::Char('G') => self.select(&tree, usize::MAX),
+      KeyCode::Right | KeyCode::Enter | KeyCode::Char('l') => self.open(&mut tree),
+      KeyCode::Left | KeyCode::Backspace | KeyCode::Char('h') | KeyCode::Esc => self.back(&tree),
+      KeyCode::Char('d') | KeyCode::Delete => self.ask_delete(&tree),
+      KeyCode::Char('e') if cfg!(target_os = "macos") => return Action::Reveal(self.target(&tree)),
+      KeyCode::Char('c') => {
+        self.msg = faint("Copied");
+        return Action::Copy(self.target(&tree));
+      }
+      KeyCode::Char('s') => self.sort = self.sort.next(),
+      KeyCode::Char('r') => self.rescan(&mut tree),
+      _ => {}
+    }
+
+    Action::None
+  }
+
+  /// A click on a header sorts by it, on a row selects it, on the selected row opens it; the
+  /// wheel moves the selection; in the dialog a click presses a button.
+  fn handle_mouse(&mut self, m: MouseEvent) -> Action {
+    let at = Position::new(m.column, m.row);
+    let wheel = match m.kind {
+      MouseEventKind::ScrollUp => -(WHEEL as isize),
+      MouseEventKind::ScrollDown => WHEEL as isize,
+      MouseEventKind::Down(MouseButton::Left) => 0,
+      _ => return Action::None,
+    };
+
+    if self.confirm.is_some() {
+      if wheel == 0 && self.hits.yes.contains(at) {
+        return Action::Delete;
+      }
+
+      if wheel == 0 && self.hits.no.contains(at) {
+        self.confirm = None;
+      }
+
+      return Action::None;
+    }
+
+    let scan = self.scan.clone();
+    let mut tree = scan.tree();
+    self.refresh(&mut tree);
+    self.msg = Span::default();
+
+    let pos = self.pos(&tree);
+    if wheel != 0 {
+      self.select(&tree, pos.saturating_add_signed(wheel));
+    } else if let Some(&(sort, _)) = self.hits.heads.iter().find(|(_, x)| x.contains(at)) {
+      self.sort = sort;
+    } else if self.hits.rows.contains(at) {
+      let i = self.offset + usize::from(at.y - self.hits.rows.y);
+      match tree.nodes[self.cur].kids.get(i) {
+        Some(&x) if x == self.sel => self.open(&mut tree),
+        Some(_) => self.select(&tree, i),
+        None => {}
+      }
+    }
+
+    Action::None
+  }
+
+  fn open(&mut self, tree: &mut Tree) {
+    let Some(x) = tree.nodes.get(self.sel) else { return };
+    if !x.is_dir {
+      return;
+    }
+
+    if x.other_fs {
+      self.msg = faint("Another filesystem, not scanned: run dudl on it");
+      return;
+    }
+
+    if x.err {
+      self.msg = faint("No access to this folder");
+      return;
+    }
+
+    (self.cur, self.sel, self.top, self.offset) = (self.sel, NONE, true, 0);
+    self.refresh(tree);
+  }
+
+  fn back(&mut self, tree: &Tree) {
+    let parent = tree.nodes[self.cur].parent;
+    if parent != NONE {
+      (self.cur, self.sel, self.top) = (parent, self.cur, false);
+    }
+  }
+
+  fn ask_delete(&mut self, tree: &Tree) {
+    if tree.nodes.get(self.sel).is_some_and(|x| !x.other_fs) {
+      (self.confirm, self.yes) = (Some(self.sel), true);
+    }
+  }
+
+  fn rescan(&mut self, tree: &mut Tree) {
+    self.top = true;
+    let path = tree.path(&self.root, self.cur);
+    match self.scan.rescan(tree, self.cur, path) {
+      Ok(()) => _ = self.started.get_or_insert_with(Instant::now),
+      Err(e) => self.msg = warn(format!("Cannot rescan: {e}")),
+    }
+  }
+
+  fn delete(&mut self, id: usize) {
+    let scan = self.scan.clone();
+    let (path, name, is_dir) = {
+      let tree = scan.tree();
+      (tree.path(&self.root, id), label(&tree.nodes[id]), tree.nodes[id].is_dir)
+    };
+
+    if is_dir && let Err(e) = scan::one_fs(&path) {
+      self.msg = warn(format!("Cannot delete {name}: {e}"));
+      return;
+    }
+
+    // without the lock, so the scan goes on while a big folder is removed; a symlink goes itself
+    let res = if is_dir { fs::remove_dir_all(&path) } else { fs::remove_file(&path) };
+    let mut tree = scan.tree();
+    match res {
+      Ok(()) => {
+        // less than the entry's size when a hard link to a file in it stays elsewhere
+        let before = tree.nodes[0].size;
+        tree.detach(id);
+        let freed = before.saturating_sub(tree.nodes[0].size);
+        self.msg = faint(format!("Deleted {name}, freed {}", fmt_size(freed)));
+      }
+      Err(e) => {
+        self.msg = warn(format!("Cannot delete {name}: {e}"));
+
+        // a folder may be half deleted: scan what is left
+        if is_dir && scan.rescan(&mut tree, id, path).is_ok() {
+          self.started.get_or_insert_with(Instant::now);
+        }
+      }
+    }
+
+    self.disk = disk_space(&self.root);
+  }
+
+  // MARK: Drawing
+
+  fn draw(&mut self, f: &mut Frame) {
+    let scan = self.scan.clone();
+    let mut tree = scan.tree();
+    self.refresh(&mut tree);
+
+    let busy = scan.busy();
+    if !busy && let Some(started) = self.started.take() {
+      (self.disk, self.took) = (disk_space(&self.root), Some(started.elapsed()));
+    }
+
+    let area = f.area();
+    let cur = &tree.nodes[self.cur];
+    // as in macmon: the folder left with its totals dim, `dudl vX` right; the version gives way
+    // first
+    let info = format!(" · {} · {} items", fmt_size(cur.size), fmt_count(cur.items));
+    let version = format!("{} v{}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+    let path = tilde(&tree.path(&self.root, self.cur));
+    let width = area.width as usize;
+    let need = 8 + path.chars().count() + info.chars().count() + version.chars().count();
+    let version = if need <= width { version } else { String::new() };
+    let room = width.saturating_sub(8 + info.chars().count() + version.chars().count());
+    let path = shorten(&path, room);
+
+    let status = match self.started {
+      _ if !self.msg.content.is_empty() => self.msg.clone(),
+      Some(t) => {
+        let spin = SPINNER[(t.elapsed().as_millis() / 100) as usize % SPINNER.len()];
+        faint(format!("{spin} scanning {:.1} s", t.elapsed().as_secs_f64()))
+      }
+      None => {
+        let free = self.disk.map(|(free, _)| format!("{} free", fmt_size(free)));
+        let took = self.took.map(|x| format!("scan {:.1} s", x.as_secs_f64()));
+        faint(free.into_iter().chain(took).collect::<Vec<_>>().join(" · "))
+      }
+    };
+
+    // the status gives way to the hints, with a dash between them: `╰─ status ─ hints ─╯`
+    let hints = hints(HINTS);
+    let room = width.saturating_sub(9 + hints.iter().map(Span::width).sum::<usize>());
+    let mut block = frame().title(left(vec![text(path), dim(info)])).title_bottom(right(hints));
+    if room >= 8 && !status.content.is_empty() {
+      let status = Span::styled(shorten_end(&status.content, room), status.style);
+      block = block.title_bottom(left(vec![status]));
+    }
+
+    if !version.is_empty() {
+      block = block.title(right(vec![text(version)]));
+    }
+
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let h = (inner.height as usize).saturating_sub(1).max(1);
+    self.page = h.saturating_sub(1).max(1);
+    let pos = self.pos(&tree);
+    if pos < self.offset {
+      self.offset = pos;
+    } else if pos >= self.offset + h {
+      self.offset = pos + 1 - h;
+    }
+
+    // one blank cell between the columns and each border, as in macmon
+    self.hits =
+      Hits { rows: Rect { y: inner.y + 1, height: h as u16, ..inner }, ..Hits::default() };
+    self.draw_rows(f, &tree, inner.inner(Margin::new(1, 0)), busy);
+    let kids = &tree.nodes[self.cur].kids;
+    if let Some(at) =
+      kids.iter().position(|&x| x == self.sel).and_then(|x| x.checked_sub(self.offset))
+      && at < h
+    {
+      // from border to border, so the row reads as one bar
+      let row = Rect { y: inner.y + 1 + at as u16, height: 1, ..inner };
+      f.buffer_mut().set_style(row, SELECTED);
+    }
+
+    // over the right border: `↑` and `↓` at the ends, the thumb between them
+    if kids.len() > h && h >= 3 {
+      let mut state = ScrollbarState::new(kids.len() - h + 1).position(self.offset);
+      let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+        .begin_symbol(Some("↑"))
+        .end_symbol(Some("↓"))
+        .track_symbol(None)
+        .thumb_symbol("┃")
+        .style(BORDER)
+        .thumb_style(TEXT);
+      let rows = Rect { y: inner.y + 1, height: h as u16, ..area };
+      f.render_stateful_widget(bar, rows, &mut state);
+    }
+
+    if let Some(id) = self.confirm {
+      (self.hits.yes, self.hits.no) = draw_confirm(f, &tree, &self.root, id, self.yes);
+    }
+  }
+
+  fn draw_rows(&mut self, f: &mut Frame, tree: &Tree, area: Rect, busy: bool) {
+    let cur = &tree.nodes[self.cur];
+    if cur.kids.is_empty() {
+      let text = match () {
+        _ if cur.err => "no access",
+        _ if busy => "scanning…",
+        _ => "empty folder",
+      };
+
+      let [area] = Layout::vertical([Constraint::Length(1)]).flex(Flex::Center).areas(area);
+      f.render_widget(Line::from(dim(text)).centered(), area);
+      return;
+    }
+
+    // bold; the sorted column in the text color with its order, the others dim
+    let head = |x: Option<Sort>, name: &str| {
+      let (color, name) = match x {
+        Some(Sort::Name) if self.sort == Sort::Name => (TEXT, format!("{name} ↑")),
+        Some(x) if self.sort == x => (TEXT, format!("{name} ↓")),
+        _ => (DIM, name.into()),
+      };
+
+      Span::styled(name, Style::new().fg(color).add_modifier(Modifier::BOLD))
+    };
+    let header = Row::new([
+      Cell::from(Line::from(head(Some(Sort::Size), "SIZE")).right_aligned()),
+      Cell::from(Line::from(head(None, "%")).right_aligned()),
+      Cell::from(Line::from(head(Some(Sort::Items), "ITEMS")).right_aligned()),
+      Cell::from(head(Some(Sort::Name), "NAME")),
+    ]);
+
+    let total = cur.size.max(1) as f64;
+    let rows = cur.kids.iter().skip(self.offset).take(area.height as usize).map(|&id| {
+      let x = &tree.nodes[id];
+      let share = x.size as f64 / total;
+      let (size, pct) = match x.size {
+        _ if x.other_fs => (dim("-"), dim("-")),
+        0 => (dim("0B"), dim("0.0")),
+        _ => {
+          let color = gradient(share);
+          (
+            Span::styled(fmt_size(x.size), color),
+            Span::styled(format!("{:.1}", share * 100.0), color),
+          )
+        }
+      };
+
+      let items = match x.items {
+        _ if !x.is_dir || x.other_fs => Span::default(),
+        0 => dim("0"),
+        n => text(fmt_count(n)),
+      };
+
+      let target = match x.is_link {
+        true => fs::read_link(tree.path(&self.root, id)).ok(),
+        false => None,
+      };
+
+      let note = match (x.other_fs, x.err, target) {
+        (true, ..) => dim("  other filesystem"),
+        (_, true, _) => warn("  no access"),
+        (.., Some(target)) => dim(format!(" → {}", tilde(&target))),
+        _ => Span::default(),
+      };
+
+      Row::new([
+        Cell::from(Line::from(size).right_aligned()),
+        Cell::from(Line::from(pct).right_aligned()),
+        Cell::from(Line::from(items).right_aligned()),
+        Cell::from(Line::from(vec![text(label(x)), note])),
+      ])
+    });
+
+    let cols = Layout::horizontal(WIDTHS).spacing(1).split(Rect { height: 1, ..area });
+    let sorts = [Sort::Size, Sort::Size, Sort::Items, Sort::Name];
+    self.hits.heads = sorts.into_iter().zip(cols.iter().copied()).collect();
+    f.render_widget(Table::new(rows, WIDTHS).header(header), area);
+  }
+}
+
+/// The dialog before a delete, as macmon's popups: the entry, its path and size, Yes and No
+/// buttons. Returns where the buttons are.
+fn draw_confirm(f: &mut Frame, tree: &Tree, root: &Path, id: usize, yes: bool) -> (Rect, Rect) {
+  let x = &tree.nodes[id];
+  let size = fmt_size(x.size);
+  let w = 60.min(f.area().width.saturating_sub(4));
+  let room = usize::from(w).saturating_sub(6);
+  let what = match x.is_dir {
+    true => {
+      format!("{} {} inside, this cannot be undone", fmt_count(x.items), plural(x.items, "item"))
+    }
+    false => "This cannot be undone".into(),
+  };
+
+  let lines =
+    vec![Line::from(text(shorten(&tilde(&tree.path(root, id)), room))), Line::from(dim(what))];
+
+  // `─ Delete ` and `? ` on the left, ` size ─` on the right, a dash between, the corners
+  let name = shorten_end(&label(x), usize::from(w).saturating_sub(16 + size.len()));
+  let block = frame()
+    .title(left(vec![heading(format!("Delete {name}?"))]))
+    .title(right(vec![text(size)]))
+    .padding(Padding::new(2, 2, 1, 1));
+  let area = centered(f.area(), w, 8.min(f.area().height));
+  let inner = block.inner(area);
+  f.render_widget(Clear, area);
+  f.render_widget(block, area);
+  f.render_widget(Paragraph::new(lines), inner);
+
+  // centred below a blank row; the selected button a gray bar, the others with dim brackets and
+  // their letter a key
+  let y = inner.y + 3;
+  let mut at = inner.x + inner.width.saturating_sub(16) / 2;
+  let mut rects = [Rect::default(); 2];
+  for (i, (label, on)) in [("Yes", yes), ("No", !yes)].into_iter().enumerate() {
+    let line = match on {
+      true => Line::from(Span::styled(format!("[ {label} ]"), SELECTED)),
+      false => Line::from(vec![dim("[ "), key(&label[..1]), faint(&label[1..]), dim(" ]")]),
+    };
+
+    rects[i] = Rect::new(at, y, label.len() as u16 + 4, 1).intersection(inner);
+    f.render_widget(line, rects[i]);
+    at += label.len() as u16 + 7;
+  }
+
+  (rects[0], rects[1])
+}
+
+pub fn run(root: PathBuf) -> Res<()> {
+  let scan = Scan::new(&root)?;
+  ratatui::run(|term| {
+    let _mouse = Mouse::capture()?;
+    let mut app = App::new(root, scan);
+    loop {
+      term.draw(|f| app.draw(f))?;
+      let wait = if app.started.is_some() { 100 } else { 60_000 };
+      if !event::poll(Duration::from_millis(wait))? {
+        continue;
+      }
+
+      let action = match event::read()? {
+        Event::Key(key) if key.kind == KeyEventKind::Press => app.handle_key(key),
+        Event::Mouse(m) => app.handle_mouse(m),
+        _ => continue,
+      };
+
+      match action {
+        Action::None => {}
+        Action::Quit => return Ok(()),
+        Action::Delete => {
+          let Some(id) = app.confirm.take() else { continue };
+          app.msg = faint("Deleting…");
+          term.draw(|f| app.draw(f))?;
+          app.delete(id);
+        }
+        Action::Reveal(path) => reveal(&path),
+        Action::Copy(path) => copy(&path.to_string_lossy()),
+      }
+    }
+  })
+}
+
+/// Shows `path` selected in Finder. Spawned without stdio and reaped on a thread, so the UI never
+/// waits and no zombie stays.
+fn reveal(path: &Path) {
+  let mut open = Command::new("/usr/bin/open");
+  open.arg("-R").arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+  if let Ok(mut child) = open.spawn() {
+    thread::spawn(move || child.wait());
+  }
+}
+
+/// Puts `text` on the clipboard with pbcopy, written and reaped on a thread as in `reveal`.
+/// pbcopy reads its input in the locale's encoding, so the UTF-8 text gets a UTF-8 locale.
+#[cfg(target_os = "macos")]
+fn copy(text: &str) {
+  let mut pbcopy = Command::new("/usr/bin/pbcopy");
+  pbcopy.env("LC_ALL", "en_US.UTF-8").stdin(Stdio::piped());
+  pbcopy.stdout(Stdio::null()).stderr(Stdio::null());
+  if let Ok(mut child) = pbcopy.spawn() {
+    let (stdin, text) = (child.stdin.take(), text.to_string());
+    thread::spawn(move || {
+      // closing stdin ends pbcopy's input
+      stdin.map(|mut x| x.write_all(text.as_bytes()));
+      child.wait()
+    });
+  }
+}
+
+/// Puts `text` on the clipboard through the terminal (OSC 52), which works over ssh too in the
+/// terminals that support it.
+#[cfg(not(target_os = "macos"))]
+fn copy(text: &str) {
+  let mut out = io::stdout();
+  _ = write!(out, "\x1b]52;c;{}\x07", base64(text.as_bytes())).and_then(|_| out.flush());
+}
+
+#[cfg(not(target_os = "macos"))]
+fn base64(data: &[u8]) -> String {
+  const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  let mut out = String::new();
+  for chunk in data.chunks(3) {
+    let n = chunk.iter().enumerate().fold(0, |n, (i, &b)| n | u32::from(b) << (16 - 8 * i));
+    for i in 0..4 {
+      out.push(if i <= chunk.len() { ABC[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+    }
+  }
+
+  out
+}
+
+/// Clicks and the wheel go to dudl while it lives, instead of selecting text in the terminal.
+struct Mouse;
+
+impl Mouse {
+  fn capture() -> io::Result<Self> {
+    execute!(io::stdout(), EnableMouseCapture)?;
+    Ok(Self)
+  }
+}
+
+impl Drop for Mouse {
+  fn drop(&mut self) {
+    _ = execute!(io::stdout(), DisableMouseCapture);
+  }
+}
+
+// MARK: Helpers
+
+/// A rounded box with titles in the default text color.
+fn frame() -> Block<'static> {
+  Block::bordered()
+    .border_type(BorderType::Rounded)
+    .border_style(BORDER)
+    .title_style(Style::new().fg(TEXT))
+}
+
+/// A title on the left of a border: `╭─ text ──`.
+fn left(spans: Vec<Span<'static>>) -> Line<'static> {
+  let mut line = vec![Span::styled("─ ", BORDER)];
+  line.extend(spans);
+  line.push(" ".into());
+  Line::from(line)
+}
+
+/// A title on the right of a border: `── text ─╮`.
+fn right(spans: Vec<Span<'static>>) -> Line<'static> {
+  let mut line = vec![Span::raw(" ")];
+  line.extend(spans);
+  line.push(Span::styled(" ─", BORDER));
+  Line::from(line).right_aligned()
+}
+
+/// An area `w` by `h` in the middle of `area`.
+fn centered(area: Rect, w: u16, h: u16) -> Rect {
+  let [area] = Layout::horizontal([Constraint::Length(w)]).flex(Flex::Center).areas(area);
+  let [area] = Layout::vertical([Constraint::Length(h)]).flex(Flex::Center).areas(area);
+  area
+}
+
+/// Key hints joined by a dim `|`: a letter key is lit inside its label (`quit`), other keys go
+/// before it.
+fn hints(items: &[(&'static str, &'static str)]) -> Vec<Span<'static>> {
+  let mut spans = vec![];
+  for (i, &(k, label)) in items.iter().enumerate() {
+    if i > 0 {
+      spans.push(dim(" | "));
+    }
+
+    match label.find(k) {
+      Some(at) if k.len() == 1 => {
+        spans.extend([faint(&label[..at]), key(k), faint(&label[at + 1..])])
+      }
+      _ => spans.extend([key(k), faint(format!(" {label}"))]),
+    }
+  }
+
+  spans
+}
+
+// MARK: Theme
+
+fn text(x: impl Into<Cow<'static, str>>) -> Span<'static> {
+  Span::styled(x, TEXT)
+}
+
+fn dim(x: impl Into<Cow<'static, str>>) -> Span<'static> {
+  Span::styled(x, DIM)
+}
+
+/// The text color made faint, which reads the same in light and dark themes: labels, status.
+fn faint(x: impl Into<Cow<'static, str>>) -> Span<'static> {
+  Span::styled(x, Style::new().fg(TEXT).add_modifier(Modifier::DIM))
+}
+
+fn heading(x: impl Into<Cow<'static, str>>) -> Span<'static> {
+  Span::styled(x, Style::new().fg(TEXT).add_modifier(Modifier::BOLD))
+}
+
+fn key(x: impl Into<Cow<'static, str>>) -> Span<'static> {
+  Span::styled(x, KEY)
+}
+
+fn warn(x: impl Into<Cow<'static, str>>) -> Span<'static> {
+  Span::styled(x, Color::Red)
+}
+
+/// Green up to a third of the folder, yellow up to two thirds, red above: macmon's load colors.
+fn gradient(share: f64) -> Color {
+  match share {
+    x if x <= 1.0 / 3.0 => Color::Green,
+    x if x <= 2.0 / 3.0 => Color::Yellow,
+    _ => Color::Red,
+  }
+}
+
+/// The Latin letter on the same key of a Russian or Ukrainian layout, so keys work in either.
+fn latin(c: char) -> char {
+  const NATIVE: &str = "йцукенгшщзхъфывапролджэячсмитьбюіїє";
+  const LATIN: &str = "qwertyuiop[]asdfghjkl;'zxcvbnm,.s]'";
+  let lower = c.to_lowercase().next().unwrap_or(c);
+  match NATIVE.chars().zip(LATIN.chars()).find(|&(x, _)| x == lower) {
+    Some((_, x)) if c.is_uppercase() => x.to_ascii_uppercase(),
+    Some((_, x)) => x,
+    None => c,
+  }
+}
+
+/// The end of `text` in at most `room` chars: the end of a path matters more than its start.
+fn shorten(text: &str, room: usize) -> String {
+  let n = text.chars().count();
+  if n <= room {
+    return text.into();
+  }
+
+  format!("…{}", text.chars().skip(n + 1 - room.max(1)).collect::<String>())
+}
+
+/// The start of `text` in at most `room` chars.
+fn shorten_end(text: &str, room: usize) -> String {
+  if text.chars().count() <= room {
+    return text.into();
+  }
+
+  let head: String = text.chars().take(room.saturating_sub(1)).collect();
+  format!("{}…", head.trim_end())
+}
+
+/// Free and total bytes of the filesystem holding `path`.
+fn disk_space(path: &Path) -> Option<(u64, u64)> {
+  let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+  // SAFETY: statvfs is plain data, all zeros is a valid value
+  let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+  // SAFETY: `path` is a NUL-terminated string and `st` a valid place to write to
+  if unsafe { libc::statvfs(path.as_ptr(), &mut st) } != 0 {
+    return None;
+  }
+
+  let unit = st.f_frsize as u64;
+  Some((st.f_bavail as u64 * unit, st.f_blocks as u64 * unit))
+}
+
+/// The name of an entry, a folder with `/` after it.
+fn label(x: &Node) -> String {
+  let name = x.name.to_string_lossy();
+  if x.is_dir { format!("{name}/") } else { name.into_owned() }
+}
+
+fn tilde(path: &Path) -> String {
+  let home = std::env::var_os("HOME").map(PathBuf::from);
+  match home.as_deref().and_then(|x| path.strip_prefix(x).ok()) {
+    Some(rest) if rest.as_os_str().is_empty() => "~".into(),
+    Some(rest) => format!("~/{}", rest.display()),
+    None => path.display().to_string(),
+  }
+}
+
+fn plural(n: u64, word: &str) -> String {
+  if n == 1 { word.into() } else { format!("{word}s") }
+}
+
+/// Bytes in the most readable unit, as macmon: `512B`, `64K`, `286M`, `1.5G`, `128G`, `2.0T`. The
+/// unit follows the rounded value, so 1023.9 MiB reads `1.0G`.
+fn fmt_size(bytes: u64) -> String {
+  const UNITS: [&str; 5] = ["K", "M", "G", "T", "P"];
+  if bytes < 1024 {
+    return format!("{bytes}B");
+  }
+
+  let mut v = bytes as f64 / 1024.0;
+  let mut i = 0;
+  while v >= 1023.5 && i < UNITS.len() - 1 {
+    v /= 1024.0;
+    i += 1;
+  }
+
+  // tenths from `G` on, up to `99.9`
+  match (i, v) {
+    (0 | 1, _) => format!("{v:.0}{}", UNITS[i]),
+    (_, v) if v < 99.95 => format!("{v:.1}{}", UNITS[i]),
+    _ => format!("{v:.0}{}", UNITS[i]),
+  }
+}
+
+/// A count in at most 4 chars: `999`, `8.8k`, `597k`, `1.1M`, `12M`.
+fn fmt_count(n: u64) -> String {
+  match n {
+    0..1_000 => n.to_string(),
+    1_000..9_950 => format!("{:.1}k", n as f64 / 1e3),
+    9_950..999_500 => format!("{:.0}k", n as f64 / 1e3),
+    999_500..9_950_000 => format!("{:.1}M", n as f64 / 1e6),
+    _ => format!("{:.0}M", n as f64 / 1e6),
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use ratatui::Terminal;
+  use ratatui::backend::TestBackend;
+
+  use super::*;
+  use crate::scan::tests::{scan, tmp};
+
+  fn app(dir: &Path) -> App {
+    App::new(dir.to_path_buf(), scan(dir))
+  }
+
+  fn press(app: &mut App, keys: &[KeyCode]) -> Action {
+    let mut last = Action::None;
+    for &k in keys {
+      last = app.handle_key(KeyEvent::new(k, KeyModifiers::NONE));
+    }
+
+    last
+  }
+
+  fn names(app: &mut App) -> Vec<String> {
+    let scan = app.scan.clone();
+    let mut tree = scan.tree();
+    app.refresh(&mut tree);
+    let kids = &tree.nodes[app.cur].kids;
+    kids.iter().map(|&x| tree.nodes[x].name.to_string_lossy().into_owned()).collect()
+  }
+
+  fn click(app: &mut App, kind: MouseEventKind, at: Position) -> Action {
+    let modifiers = KeyModifiers::NONE;
+    app.handle_mouse(MouseEvent { kind, column: at.x, row: at.y, modifiers })
+  }
+
+  fn screen(app: &mut App, width: u16) -> String {
+    let mut term = Terminal::new(TestBackend::new(width, 12)).unwrap();
+    term.draw(|f| app.draw(f)).unwrap();
+    term.backend().buffer().content.iter().map(|x| x.symbol()).collect()
+  }
+
+  #[test]
+  fn opens_folders_and_goes_back() {
+    let dir = tmp("nav");
+    fs::create_dir(dir.join("big")).unwrap();
+    fs::write(dir.join("big/data"), vec![1; 200_000]).unwrap();
+    fs::write(dir.join("small"), b"x").unwrap();
+
+    let mut a = app(&dir);
+    assert_eq!(names(&mut a), ["big", "small"]);
+    let big = a.sel;
+
+    press(&mut a, &[KeyCode::Down, KeyCode::Enter]);
+    assert_eq!(a.cur, 0, "a file does not open");
+
+    press(&mut a, &[KeyCode::Up, KeyCode::Enter]);
+    assert_eq!(a.cur, big);
+    assert_eq!(names(&mut a), ["data"]);
+
+    press(&mut a, &[KeyCode::Left]);
+    assert_eq!((a.cur, a.sel), (0, big));
+
+    press(&mut a, &[KeyCode::Char('s'), KeyCode::Down]);
+    assert_eq!(a.sort, Sort::Name);
+    assert_eq!(names(&mut a), ["big", "small"]);
+    fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn deletes_only_after_confirm() {
+    let dir = tmp("delete");
+    fs::create_dir(dir.join("junk")).unwrap();
+    fs::write(dir.join("junk/a"), vec![1; 100_000]).unwrap();
+    fs::write(dir.join("junk/b"), vec![1; 100_000]).unwrap();
+    fs::write(dir.join("keep"), b"x").unwrap();
+
+    let mut a = app(&dir);
+    let before = a.scan.tree().nodes[0].size;
+    press(&mut a, &[KeyCode::Char('d'), KeyCode::Char('n')]);
+    assert!(a.confirm.is_none());
+    assert_eq!(press(&mut a, &[KeyCode::Char('d'), KeyCode::Right, KeyCode::Enter]), Action::None);
+    assert!(a.confirm.is_none());
+    assert!(dir.join("junk").exists());
+
+    assert_eq!(press(&mut a, &[KeyCode::Char('d'), KeyCode::Char('y')]), Action::Delete);
+    let id = a.confirm.take().unwrap();
+    a.delete(id);
+    assert!(!dir.join("junk").exists());
+    assert_eq!(names(&mut a), ["keep"]);
+
+    let tree = a.scan.tree();
+    assert_eq!(tree.nodes[0].items, 1);
+    assert!(tree.nodes[0].size + 200_000 <= before);
+    assert_eq!(
+      a.msg.content,
+      format!("Deleted junk/, freed {}", fmt_size(before - tree.nodes[0].size))
+    );
+    fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn deletes_inside_a_folder_and_a_symlink_not_its_target() {
+    let dir = tmp("inside");
+    fs::create_dir_all(dir.join("sub/kept")).unwrap();
+    fs::write(dir.join("sub/kept/data"), vec![1; 300_000]).unwrap();
+    std::os::unix::fs::symlink(dir.join("sub/kept"), dir.join("sub/link")).unwrap();
+
+    let mut a = app(&dir);
+    let before = a.scan.tree().nodes[0].size;
+    press(&mut a, &[KeyCode::Enter, KeyCode::Down, KeyCode::Char('d'), KeyCode::Enter]);
+    let id = a.confirm.take().unwrap();
+    a.delete(id);
+    assert_eq!(names(&mut a), ["kept"]);
+    assert!(dir.join("sub/kept/data").exists());
+
+    let tree = a.scan.tree();
+    assert_eq!((tree.nodes[0].size, tree.nodes[0].items), (before, 3));
+    fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn mouse_sorts_selects_opens_and_answers_the_dialog() {
+    let dir = tmp("mouse");
+    fs::create_dir(dir.join("big")).unwrap();
+    fs::write(dir.join("big/data"), vec![1; 200_000]).unwrap();
+    fs::write(dir.join("small"), b"x").unwrap();
+
+    let mut a = app(&dir);
+    let (left, wheel) = (MouseEventKind::Down(MouseButton::Left), MouseEventKind::ScrollDown);
+    screen(&mut a, 80);
+    let name = a.hits.heads.iter().find(|x| x.0 == Sort::Name).unwrap().1.as_position();
+    click(&mut a, left, name);
+    assert_eq!((a.sort, names(&mut a)), (Sort::Name, vec!["big".into(), "small".into()]));
+
+    let rows = a.hits.rows.as_position();
+    let small = Position { y: rows.y + 1, ..rows };
+    click(&mut a, left, small);
+    assert_eq!(a.scan.tree().nodes[a.sel].name, "small");
+    click(&mut a, left, Position { y: rows.y + 5, ..rows });
+    assert_eq!(a.scan.tree().nodes[a.sel].name, "small", "a click below the rows does nothing");
+
+    click(&mut a, left, rows);
+    let big = a.sel;
+    click(&mut a, left, rows);
+    assert_eq!(a.cur, big, "a click on the selected folder opens it");
+
+    press(&mut a, &[KeyCode::Left]);
+    click(&mut a, wheel, rows);
+    assert_eq!(a.scan.tree().nodes[a.sel].name, "small");
+
+    press(&mut a, &[KeyCode::Char('d')]);
+    screen(&mut a, 80);
+    let no = a.hits.no.as_position();
+    assert_eq!(click(&mut a, left, no), Action::None);
+    assert!(a.confirm.is_none());
+    press(&mut a, &[KeyCode::Char('d')]);
+    screen(&mut a, 80);
+    let yes = a.hits.yes.as_position();
+    assert_eq!(click(&mut a, left, yes), Action::Delete);
+    fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn copies_the_path_and_shows_it_in_finder() {
+    let dir = tmp("copy");
+    fs::create_dir(dir.join("empty")).unwrap();
+
+    let mut a = app(&dir);
+    assert_eq!(press(&mut a, &[KeyCode::Char('c')]), Action::Copy(dir.join("empty")));
+    assert_eq!(a.msg.content, "Copied");
+    let finder =
+      if cfg!(target_os = "macos") { Action::Reveal(dir.join("empty")) } else { Action::None };
+    assert_eq!(press(&mut a, &[KeyCode::Char('e')]), finder);
+
+    // in an empty folder, the folder
+    press(&mut a, &[KeyCode::Enter]);
+    assert_eq!(press(&mut a, &[KeyCode::Char('c')]), Action::Copy(dir.join("empty")));
+    fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn keys_work_in_a_cyrillic_layout() {
+    let dir = tmp("layout");
+    fs::write(dir.join("file"), b"x").unwrap();
+
+    let mut a = app(&dir);
+    press(&mut a, &[KeyCode::Char('в')]);
+    assert!(a.confirm.is_some());
+    assert_eq!(press(&mut a, &[KeyCode::Char('т')]), Action::None);
+    assert!(a.confirm.is_none());
+    assert_eq!(press(&mut a, &[KeyCode::Char('й')]), Action::Quit);
+
+    for (native, want) in [('ы', 's'), ('і', 's'), ('к', 'r'), ('н', 'y'), ('П', 'G'), ('x', 'x')]
+    {
+      assert_eq!(latin(native), want);
+    }
+    fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn draws_rows_hints_and_the_dialog() {
+    let dir = tmp("draw");
+    fs::create_dir(dir.join("folder")).unwrap();
+    fs::write(dir.join("folder/data"), vec![1; 100_000]).unwrap();
+    std::os::unix::fs::symlink("folder/data", dir.join("link")).unwrap();
+
+    let mut a = app(&dir);
+    let shown = screen(&mut a, 160);
+    assert!(shown.contains("folder/"), "{shown}");
+    assert!(shown.contains("link → folder/data"), "{shown}");
+    assert!(shown.contains("SIZE ↓     %   ITEMS NAME"), "{shown}");
+    assert!(shown.contains(&format!("dudl v{} ─╮", env!("CARGO_PKG_VERSION"))), "{shown}");
+    assert!(shown.contains(" free · scan 0."), "{shown}");
+    assert!(shown.contains("copy | delete | sort | rescan | quit ─╯"), "{shown}");
+
+    // the status gives way to the hints
+    a.msg = text("Deleted node_modules/, freed 1.5G");
+    let room = hints(HINTS).iter().map(Span::width).sum::<usize>() + 9 + 11;
+    let shown = screen(&mut a, room as u16);
+    assert!(shown.contains("╰─ Deleted no… ─ "), "{shown}");
+
+    press(&mut a, &[KeyCode::Char('d')]);
+    let shown = screen(&mut a, 160);
+    assert!(shown.contains("─ Delete folder/? ─"), "{shown}");
+    assert!(shown.contains("1 item inside, this cannot be undone"), "{shown}");
+    assert!(shown.contains("[ Yes ]   [ No ]"), "{shown}");
+    fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn formats_numbers() {
+    let sizes = [
+      (0, "0B"),
+      (1023, "1023B"),
+      (4096, "4K"),
+      (286 << 20, "286M"),
+      ((1 << 30) - (1 << 16), "1.0G"),
+      (5 << 30, "5.0G"),
+      (13_300 << 20, "13.0G"),
+      (165_500 << 20, "162G"),
+      (3 << 40, "3.0T"),
+    ];
+    for (bytes, want) in sizes {
+      assert_eq!(fmt_size(bytes), want, "{bytes}");
+    }
+
+    let counts =
+      [(999, "999"), (8_800, "8.8k"), (9_960, "10k"), (597_000, "597k"), (2_300_000, "2.3M")];
+    for (n, want) in counts {
+      assert_eq!(fmt_count(n), want);
+    }
+  }
+
+  #[cfg(not(target_os = "macos"))]
+  #[test]
+  fn encodes_base64() {
+    for (text, want) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("/ü", "L8O8")]
+    {
+      assert_eq!(base64(text.as_bytes()), want);
+    }
+  }
+}
