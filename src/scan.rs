@@ -199,36 +199,192 @@ impl Job {
 
   /// Entries of the folder at `path` as nodes without a parent.
   fn list(&self, path: &Path) -> io::Result<Vec<Node>> {
-    let mut out = vec![];
-    for e in fs::read_dir(path)?.flatten() {
-      let Ok(meta) = e.metadata() else { continue };
-      let is_dir = meta.is_dir();
-      let other_fs = is_dir && (!self.devs.contains(&meta.dev()) || self.skip.contains(&e.path()));
+    let entries = read_dir(path)?;
+    let nodes = entries.into_iter().map(|x| {
+      let other_fs = x.is_dir
+        && (x.mount || !self.devs.contains(&x.dev) || self.skip.contains(&path.join(&x.name)));
 
       // a hard-linked file takes space once
-      let first = is_dir
-        || meta.nlink() < 2
-        || self
-          .seen
-          .lock()
-          .unwrap_or_else(PoisonError::into_inner)
-          .insert((meta.dev(), meta.ino()));
-      let size = if first && !other_fs { meta.blocks() * 512 } else { 0 };
-      let name = e.file_name();
-      out.push(Node {
-        name,
-        size,
-        items: 0,
-        parent: NONE,
-        kids: vec![],
-        is_dir,
-        err: false,
-        other_fs,
-      });
-    }
+      let first = x.is_dir
+        || x.links < 2
+        || self.seen.lock().unwrap_or_else(PoisonError::into_inner).insert((x.dev, x.ino));
+      let size = if first && !other_fs { x.size } else { 0 };
+      let (name, is_dir) = (x.name, x.is_dir);
+      Node { name, size, items: 0, parent: NONE, kids: vec![], is_dir, err: false, other_fs }
+    });
 
-    Ok(out)
+    Ok(nodes.collect())
   }
+}
+
+/// One entry of a folder as its listing tells it, symlinks not followed.
+struct Entry {
+  name: OsString,
+  is_dir: bool,
+  dev: u64,
+  ino: u64,
+  links: u64,
+  /// Allocated bytes.
+  size: u64,
+  /// A folder another filesystem is mounted on.
+  mount: bool,
+}
+
+/// Entries of the folder at `path`, one `stat` each; entries that can't be read are left out.
+#[cfg(not(target_os = "macos"))]
+fn read_dir(path: &Path) -> io::Result<Vec<Entry>> {
+  let mut out = vec![];
+  for e in fs::read_dir(path)?.flatten() {
+    let Ok(meta) = e.metadata() else { continue };
+    out.push(Entry {
+      name: e.file_name(),
+      is_dir: meta.is_dir(),
+      dev: meta.dev(),
+      ino: meta.ino(),
+      links: meta.nlink(),
+      size: meta.blocks() * 512,
+      mount: false,
+    });
+  }
+
+  Ok(out)
+}
+
+/// Entries of the folder at `path` with their attributes in batches, which is about twice as fast
+/// as a `stat` for each; entries that can't be read are left out.
+#[cfg(target_os = "macos")]
+fn read_dir(path: &Path) -> io::Result<Vec<Entry>> {
+  use std::cell::RefCell;
+  use std::ffi::CString;
+  use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+  use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+  // <sys/attr.h> and <sys/vnode.h>, not in libc
+  const ATTR_CMN_ERROR: u32 = 0x2000_0000;
+  const VDIR: u32 = 2;
+
+  thread_local! {
+    static BUF: RefCell<Vec<u8>> = RefCell::new(vec![0; 64 * 1024]);
+  }
+
+  let path = CString::new(path.as_os_str().as_bytes())?;
+  // SAFETY: `path` is a NUL-terminated string
+  let fd =
+    unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+  if fd < 0 {
+    return Err(io::Error::last_os_error());
+  }
+
+  // SAFETY: `fd` was just opened and nothing else owns it
+  let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+  let mut attrs = libc::attrlist {
+    bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+    reserved: 0,
+    commonattr: libc::ATTR_CMN_RETURNED_ATTRS
+      | ATTR_CMN_ERROR
+      | libc::ATTR_CMN_NAME
+      | libc::ATTR_CMN_DEVID
+      | libc::ATTR_CMN_OBJTYPE
+      | libc::ATTR_CMN_FILEID,
+    volattr: 0,
+    dirattr: libc::ATTR_DIR_MOUNTSTATUS | libc::ATTR_DIR_ALLOCSIZE,
+    fileattr: libc::ATTR_FILE_LINKCOUNT | libc::ATTR_FILE_ALLOCSIZE,
+    forkattr: 0,
+  };
+
+  BUF.with_borrow_mut(|buf| {
+    let mut out = vec![];
+    loop {
+      // SAFETY: `attrs` and `buf` stay valid during the call, and `buf.len()` is the buffer size
+      let n = unsafe {
+        let (list, data) = ((&raw mut attrs).cast(), buf.as_mut_ptr().cast());
+        libc::getattrlistbulk(fd.as_raw_fd(), list, data, buf.len(), 0)
+      };
+      if n < 0 {
+        return Err(io::Error::last_os_error());
+      }
+
+      if n == 0 {
+        return Ok(out);
+      }
+
+      // each entry: its length, the attributes it has, then those in the order of their bits,
+      // aligned to 4 bytes; the name is a reference to the bytes after them
+      let mut at = 0;
+      for _ in 0..n {
+        let len = u32::from_ne_bytes(take(buf, at)) as usize;
+        let mut x = at + 4;
+        at += len;
+
+        let mut next = |n: usize| {
+          x += n;
+          x - n
+        };
+        let [cmn, _, dir, file, _]: [u32; 5] =
+          std::array::from_fn(|_| u32::from_ne_bytes(take(buf, next(4))));
+        if cmn & ATTR_CMN_ERROR != 0 && u32::from_ne_bytes(take(buf, next(4))) != 0 {
+          continue;
+        }
+
+        let mut e = Entry {
+          name: OsString::new(),
+          is_dir: false,
+          dev: 0,
+          ino: 0,
+          links: 1,
+          size: 0,
+          mount: false,
+        };
+        if cmn & libc::ATTR_CMN_NAME != 0 {
+          let base = next(8);
+          let start = base.saturating_add_signed(i32::from_ne_bytes(take(buf, base)) as isize);
+          let len = u32::from_ne_bytes(take(buf, base + 4)) as usize;
+          let name = &buf[start..start + len.saturating_sub(1)];
+          e.name = OsString::from_vec(name.to_vec());
+        }
+
+        if cmn & libc::ATTR_CMN_DEVID != 0 {
+          e.dev = i32::from_ne_bytes(take(buf, next(4))) as u64;
+        }
+
+        if cmn & libc::ATTR_CMN_OBJTYPE != 0 {
+          e.is_dir = u32::from_ne_bytes(take(buf, next(4))) == VDIR;
+        }
+
+        if cmn & libc::ATTR_CMN_FILEID != 0 {
+          e.ino = u64::from_ne_bytes(take(buf, next(8)));
+        }
+
+        if dir & libc::ATTR_DIR_MOUNTSTATUS != 0 {
+          e.mount = u32::from_ne_bytes(take(buf, next(4))) & libc::DIR_MNTSTATUS_MNTPOINT != 0;
+        }
+
+        if dir & libc::ATTR_DIR_ALLOCSIZE != 0 {
+          e.size = i64::from_ne_bytes(take(buf, next(8))).max(0) as u64;
+        }
+
+        if file & libc::ATTR_FILE_LINKCOUNT != 0 {
+          e.links = u32::from_ne_bytes(take(buf, next(4))).into();
+        }
+
+        if file & libc::ATTR_FILE_ALLOCSIZE != 0 {
+          e.size = i64::from_ne_bytes(take(buf, next(8))).max(0) as u64;
+        }
+
+        if !e.name.is_empty() {
+          out.push(e);
+        }
+      }
+    }
+  })
+}
+
+/// `N` bytes of `buf` from `at`.
+#[cfg(target_os = "macos")]
+fn take<const N: usize>(buf: &[u8], at: usize) -> [u8; N] {
+  let mut x = [0; N];
+  x.copy_from_slice(&buf[at..at + N]);
+  x
 }
 
 #[cfg(test)]
