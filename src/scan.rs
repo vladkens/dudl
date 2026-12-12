@@ -212,6 +212,24 @@ impl Job {
   }
 }
 
+/// Fails when a folder below `path` is on another filesystem: `fs::remove_dir_all` would delete
+/// its files too.
+pub fn one_fs(path: &Path) -> io::Result<()> {
+  let dev = fs::symlink_metadata(path)?.dev();
+  let mut dirs = vec![path.to_path_buf()];
+  while let Some(dir) = dirs.pop() {
+    for x in read_dir(&dir)?.into_iter().filter(|x| x.is_dir) {
+      if x.mount || x.dev != dev {
+        return Err(io::Error::other("another filesystem is mounted inside"));
+      }
+
+      dirs.push(dir.join(&x.name));
+    }
+  }
+
+  Ok(())
+}
+
 /// One entry of a folder as its listing tells it, symlinks not followed.
 struct Entry {
   name: OsString,
@@ -507,6 +525,18 @@ pub(crate) mod tests {
     assert_eq!(tree.nodes[0].size, size - a_size);
     assert_eq!(tree.nodes[0].items, 1);
     assert_eq!(tree.path(&dir, a), dir.join("a"));
+    fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn finds_other_filesystems_below_a_folder() {
+    let dir = tmp("one-fs");
+    fs::create_dir_all(dir.join("a/b")).unwrap();
+    assert!(one_fs(&dir).is_ok());
+
+    // mount points right inside
+    let mounts = Path::new(if cfg!(target_os = "macos") { "/System/Volumes" } else { "/" });
+    assert!(one_fs(mounts).is_err());
     fs::remove_dir_all(&dir).unwrap();
   }
 }

@@ -18,7 +18,7 @@ Scans PATH (the current folder by default) without leaving its filesystem and li
 - `s` sort by size, name or item count, `r` rescan the folder, `q` quit
 - mouse: click a header to sort, a row to select, the selected folder to open
 
-Sizes are allocated space, as `du` counts it: a hard-linked file counts once, a symlink shows where it points and is not followed. On Linux the path is copied through the terminal (OSC 52), over ssh too. On macOS, give the terminal Full Disk Access to read every folder.
+Sizes are allocated space, as `du` counts it: a hard-linked file counts once, a symlink shows where it points and is not followed. A folder with another filesystem mounted inside is not deleted. On Linux the path is copied through the terminal (OSC 52), over ssh too. On macOS, give the terminal Full Disk Access to read every folder.
 
 ## Build
 

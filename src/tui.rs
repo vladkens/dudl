@@ -25,7 +25,7 @@ use ratatui::widgets::{
   ScrollbarState, Table,
 };
 
-use crate::scan::{NONE, Node, Scan, Tree};
+use crate::scan::{self, NONE, Node, Scan, Tree};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -320,6 +320,11 @@ impl App {
       let tree = scan.tree();
       (tree.path(&self.root, id), label(&tree.nodes[id]), tree.nodes[id].is_dir)
     };
+
+    if is_dir && let Err(e) = scan::one_fs(&path) {
+      self.msg = warn(format!("Cannot delete {name}: {e}"));
+      return;
+    }
 
     // without the lock, so the scan goes on while a big folder is removed; a symlink goes itself
     let res = if is_dir { fs::remove_dir_all(&path) } else { fs::remove_file(&path) };
