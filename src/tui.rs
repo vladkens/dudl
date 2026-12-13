@@ -31,10 +31,10 @@ use crate::scan::{self, NONE, Node, Scan, Tree};
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
 // the colors of macmon: the terminal's own palette, so dudl follows its theme
-const BORDER: Color = Color::DarkGray;
+pub(crate) const BORDER: Color = Color::DarkGray;
 /// Secondary text: totals, separators, zeros.
 const DIM: Color = Color::DarkGray;
-const TEXT: Color = Color::Reset;
+pub(crate) const TEXT: Color = Color::Reset;
 /// The key in a hint or a button; no value uses cyan.
 const KEY: Color = Color::Cyan;
 /// The selected row or button: one gray bar in the text color, faint and colored text included.
@@ -920,7 +920,7 @@ impl Drop for Mouse {
 // MARK: Helpers
 
 /// A rounded box with titles in the default text color.
-fn frame() -> Block<'static> {
+pub(crate) fn frame() -> Block<'static> {
   Block::bordered()
     .border_type(BorderType::Rounded)
     .border_style(BORDER)
@@ -928,7 +928,7 @@ fn frame() -> Block<'static> {
 }
 
 /// A title on the left of a border: `╭─ text ──`.
-fn left(spans: Vec<Span<'static>>) -> Line<'static> {
+pub(crate) fn left(spans: Vec<Span<'static>>) -> Line<'static> {
   let mut line = vec![Span::styled("─ ", BORDER)];
   line.extend(spans);
   line.push(" ".into());
@@ -936,7 +936,7 @@ fn left(spans: Vec<Span<'static>>) -> Line<'static> {
 }
 
 /// A title on the right of a border: `── text ─╮`.
-fn right(spans: Vec<Span<'static>>) -> Line<'static> {
+pub(crate) fn right(spans: Vec<Span<'static>>) -> Line<'static> {
   let mut line = vec![Span::raw(" ")];
   line.extend(spans);
   line.push(Span::styled(" ─", BORDER));
@@ -952,7 +952,7 @@ fn centered(area: Rect, w: u16, h: u16) -> Rect {
 
 /// Key hints joined by a dim `|`: a letter key is lit inside its label (`quit`), other keys go
 /// before it, a key without a label stands alone (`?`).
-fn hints(items: &[(&'static str, &'static str)]) -> Vec<Span<'static>> {
+pub(crate) fn hints(items: &[(&'static str, &'static str)]) -> Vec<Span<'static>> {
   let mut spans = vec![];
   for (i, &(k, label)) in items.iter().enumerate() {
     if i > 0 {
@@ -973,16 +973,16 @@ fn hints(items: &[(&'static str, &'static str)]) -> Vec<Span<'static>> {
 
 // MARK: Theme
 
-fn text(x: impl Into<Cow<'static, str>>) -> Span<'static> {
+pub(crate) fn text(x: impl Into<Cow<'static, str>>) -> Span<'static> {
   Span::styled(x, TEXT)
 }
 
-fn dim(x: impl Into<Cow<'static, str>>) -> Span<'static> {
+pub(crate) fn dim(x: impl Into<Cow<'static, str>>) -> Span<'static> {
   Span::styled(x, DIM)
 }
 
 /// The text color made faint, which reads the same in light and dark themes: labels, status.
-fn faint(x: impl Into<Cow<'static, str>>) -> Span<'static> {
+pub(crate) fn faint(x: impl Into<Cow<'static, str>>) -> Span<'static> {
   Span::styled(x, Style::new().fg(TEXT).add_modifier(Modifier::DIM))
 }
 
@@ -1043,7 +1043,7 @@ fn caseless(x: &Node) -> impl Iterator<Item = u8> + '_ {
 }
 
 /// The end of `text` in at most `room` chars: the end of a path matters more than its start.
-fn shorten(text: &str, room: usize) -> String {
+pub(crate) fn shorten(text: &str, room: usize) -> String {
   let n = text.chars().count();
   if n <= room {
     return text.into();
@@ -1114,7 +1114,7 @@ fn label(x: &Node) -> String {
   if x.is_dir { format!("{name}/") } else { name.into_owned() }
 }
 
-fn tilde(path: &Path) -> String {
+pub(crate) fn tilde(path: &Path) -> String {
   let home = std::env::var_os("HOME").map(PathBuf::from);
   match home.as_deref().and_then(|x| path.strip_prefix(x).ok()) {
     Some(rest) if rest.as_os_str().is_empty() => "~".into(),
@@ -1129,7 +1129,7 @@ fn plural(n: u64, word: &str) -> String {
 
 /// Bytes in the most readable unit, as macmon: `512B`, `64K`, `286M`, `1.5G`, `128G`, `2.0T`. The
 /// unit follows the rounded value, so 1023.9 MiB reads `1.0G`.
-fn fmt_size(bytes: u64) -> String {
+pub(crate) fn fmt_size(bytes: u64) -> String {
   const UNITS: [&str; 5] = ["K", "M", "G", "T", "P"];
   if bytes < 1024 {
     return format!("{bytes}B");
