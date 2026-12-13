@@ -123,11 +123,16 @@ struct Text {
 
 impl View {
   pub fn open(path: &Path) -> io::Result<Self> {
-    // O_NONBLOCK, so a FIFO put in the file's place can't hang the UI; it is refused below
+    let odd = || io::Error::other("not a regular file");
+    if !std::fs::metadata(path)?.is_file() {
+      return Err(odd());
+    }
+
+    // O_NONBLOCK, so a FIFO put in its place meanwhile cannot hang the UI; it is refused below
     let file = File::options().read(true).custom_flags(libc::O_NONBLOCK).open(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
-      return Err(io::Error::other("not a regular file"));
+      return Err(odd());
     }
 
     let mut data = Vec::with_capacity(CAP.min(meta.len() as usize));
@@ -597,6 +602,14 @@ mod tests {
     // SAFETY: `c` is a NUL-terminated path
     assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
     assert_eq!(View::open(&fifo).err().unwrap().to_string(), "not a regular file");
+
+    // nor is a socket or a device opened
+    let sock = dir.join("sock");
+    let _listen = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    for x in [sock.as_path(), Path::new("/dev/null")] {
+      assert_eq!(View::open(x).err().unwrap().to_string(), "not a regular file", "{x:?}");
+    }
+
     std::fs::remove_dir_all(&dir).unwrap();
   }
 
