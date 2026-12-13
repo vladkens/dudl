@@ -2,10 +2,10 @@
 //! Terminal UI: browse the tree by size while it is scanned, delete what takes space.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -41,21 +41,28 @@ const KEY: Color = Color::Cyan;
 const SELECTED: Style = Style::new().fg(TEXT).bg(Color::DarkGray).remove_modifier(Modifier::DIM);
 // Finder is macOS only
 const HINTS: &[(&str, &str)] = if cfg!(target_os = "macos") {
-  &[("e", "finder"), ("c", "copy"), ("d", "delete"), ("s", "sort"), ("r", "rescan"), ("q", "quit")]
+  &[
+    ("i", "info"),
+    ("e", "finder"),
+    ("c", "copy"),
+    ("d", "delete"),
+    ("s", "sort"),
+    ("r", "rescan"),
+    ("q", "quit"),
+  ]
 } else {
-  &[("c", "copy"), ("d", "delete"), ("s", "sort"), ("r", "rescan"), ("q", "quit")]
+  &[("i", "info"), ("c", "copy"), ("d", "delete"), ("s", "sort"), ("r", "rescan"), ("q", "quit")]
 };
-/// Columns after the margin: SIZE, %, ITEMS, then `ATTRS`, then NAME in the rest, one blank cell
-/// between them.
-const WIDTHS: [u16; 3] = [6, 5, 7];
-/// What `ls -l` shows, with the widths; OWNER widens to the longest name in the folder.
-const ATTRS: [(&str, u16); 3] = [("PERMS", 10), ("OWNER", 5), ("MODIFIED", 12)];
-/// Cells NAME keeps on a narrow terminal: `ATTRS` give way first, from the left.
+/// Columns after the margin: ITEMS, AGE, %, SIZE, then NAME in the rest, one blank cell between
+/// them; what decides is next to the name.
+const WIDTHS: [u16; 4] = [7, 4, 5, 6];
+/// Cells NAME keeps on a narrow terminal: AGE gives way first.
 const NAME: u16 = 30;
-/// Half a Gregorian year: an older date shows its year, as GNU ls does.
-const SIX_MONTHS: i64 = 31_556_952 / 2;
-const MONTHS: [&str; 12] =
-  ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const HOUR: i64 = 3600;
+const DAY: i64 = 24 * HOUR;
+/// The average Gregorian year, in seconds.
+const YEAR: i64 = 31_556_952;
+const MONTH: i64 = YEAR / 12;
 /// Rows the selection moves for one step of the wheel.
 const WHEEL: usize = 3;
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
@@ -109,6 +116,14 @@ struct Hits {
   rows: Rect,
   yes: Rect,
   no: Rect,
+  info: Rect,
+}
+
+/// The entry the info window shows, with what was read of it when the window opened.
+struct Info {
+  id: usize,
+  /// Permissions, owner, group, modification time and a symlink's target, as label and value.
+  lines: Vec<(&'static str, Span<'static>)>,
 }
 
 struct App {
@@ -134,8 +149,7 @@ struct App {
   /// How long the last scan took.
   took: Option<Duration>,
   hits: Hits,
-  /// User names by uid, looked up once each.
-  owners: HashMap<u32, String>,
+  info: Option<Info>,
 }
 
 impl App {
@@ -143,8 +157,8 @@ impl App {
     let disk = disk_space(&root);
     let (confirm, yes, msg, started, took) =
       (None, true, Span::default(), Some(Instant::now()), None);
-    let (cur, sel, top, offset, page, sort, hits, owners) =
-      (0, NONE, true, 0, 10, Sort::Size, Hits::default(), HashMap::new());
+    let (cur, sel, top, offset, page, sort, hits, info) =
+      (0, NONE, true, 0, 10, Sort::Size, Hits::default(), None);
     Self {
       root,
       scan,
@@ -161,7 +175,7 @@ impl App {
       started,
       took,
       hits,
-      owners,
+      info,
     }
   }
 
@@ -208,6 +222,14 @@ impl App {
       return Action::None;
     }
 
+    if self.info.is_some() {
+      if let KeyCode::Char('i' | 'q') | KeyCode::Esc | KeyCode::Enter = code {
+        self.info = None;
+      }
+
+      return Action::None;
+    }
+
     let scan = self.scan.clone();
     let mut tree = scan.tree();
     self.refresh(&mut tree);
@@ -226,6 +248,7 @@ impl App {
       KeyCode::Right | KeyCode::Enter | KeyCode::Char('l') => self.open(&mut tree),
       KeyCode::Left | KeyCode::Backspace | KeyCode::Char('h') | KeyCode::Esc => self.back(&tree),
       KeyCode::Char('d') | KeyCode::Delete => self.ask_delete(&tree),
+      KeyCode::Char('i') => self.open_info(&tree),
       KeyCode::Char('e') if cfg!(target_os = "macos") => return Action::Reveal(self.target(&tree)),
       KeyCode::Char('c') => {
         self.msg = faint("Copied");
@@ -240,7 +263,8 @@ impl App {
   }
 
   /// A click on a header sorts by it, on a row selects it, on the selected row opens it; the
-  /// wheel moves the selection; in the dialog a click presses a button.
+  /// wheel moves the selection; in the dialog a click presses a button, outside the info window
+  /// it closes it.
   fn handle_mouse(&mut self, m: MouseEvent) -> Action {
     let at = Position::new(m.column, m.row);
     let wheel = match m.kind {
@@ -257,6 +281,14 @@ impl App {
 
       if wheel == 0 && self.hits.no.contains(at) {
         self.confirm = None;
+      }
+
+      return Action::None;
+    }
+
+    if self.info.is_some() {
+      if wheel == 0 && !self.hits.info.contains(at) {
+        self.info = None;
       }
 
       return Action::None;
@@ -315,6 +347,27 @@ impl App {
     if tree.nodes.get(self.sel).is_some_and(|x| !x.other_fs) {
       (self.confirm, self.yes) = (Some(self.sel), true);
     }
+  }
+
+  /// Opens the info window on the selected entry, or on the current folder when it is empty.
+  fn open_info(&mut self, tree: &Tree) {
+    let id = if self.sel == NONE { self.cur } else { self.sel };
+    let path = tree.path(&self.root, id);
+    let mut lines = match fs::symlink_metadata(&path) {
+      Ok(meta) => vec![
+        ("Permissions", text(fmt_mode(meta.mode()))),
+        ("Owner", text(user_name(meta.uid()))),
+        ("Group", text(group_name(meta.gid()))),
+        ("Modified", text(fmt_time(meta.mtime()))),
+      ],
+      Err(e) => vec![("Error", warn(e.to_string()))],
+    };
+
+    if let Ok(target) = fs::read_link(&path) {
+      lines.push(("Target", text(tilde(&target))));
+    }
+
+    self.info = Some(Info { id, lines });
   }
 
   fn rescan(&mut self, tree: &mut Tree) {
@@ -456,6 +509,10 @@ impl App {
     if let Some(id) = self.confirm {
       (self.hits.yes, self.hits.no) = draw_confirm(f, &tree, &self.root, id, self.yes);
     }
+
+    if let Some(info) = &self.info {
+      self.hits.info = draw_info(f, &tree, &self.root, info);
+    }
   }
 
   fn draw_rows(&mut self, f: &mut Frame, tree: &Tree, area: Rect, busy: bool) {
@@ -472,18 +529,7 @@ impl App {
       return;
     }
 
-    let mut attrs = ATTRS;
-    for &k in &cur.kids {
-      let uid = tree.nodes[k].uid;
-      let name = self.owners.entry(uid).or_insert_with(|| user_name(uid));
-      attrs[1].1 = attrs[1].1.max(name.chars().count() as u16);
-    }
-
-    let rest = area.width.saturating_sub(WIDTHS.iter().map(|w| w + 1).sum::<u16>() + NAME);
-    let room = |x: &[(&str, u16)]| x.iter().map(|x| x.1 + 1).sum::<u16>();
-    let skip = (0..3).find(|&i| room(&attrs[i..]) <= rest).unwrap_or(3);
-    let attrs = &attrs[skip..];
-
+    let age = WIDTHS.iter().map(|w| w + 1).sum::<u16>() + NAME <= area.width;
     // bold; the sorted column in the text color with its order, the others dim
     let head = |x: Option<Sort>, name: &str| {
       let (color, name) = match x {
@@ -495,13 +541,13 @@ impl App {
       Span::styled(name, Style::new().fg(color).add_modifier(Modifier::BOLD))
     };
 
-    let mut header = vec![
-      Cell::from(Line::from(head(Some(Sort::Size), "SIZE")).right_aligned()),
-      Cell::from(Line::from(head(None, "%")).right_aligned()),
+    let header = [
       Cell::from(Line::from(head(Some(Sort::Items), "ITEMS")).right_aligned()),
+      Cell::from(Line::from(head(None, "AGE")).right_aligned()),
+      Cell::from(Line::from(head(None, "%")).right_aligned()),
+      Cell::from(Line::from(head(Some(Sort::Size), "SIZE")).right_aligned()),
+      Cell::from(head(Some(Sort::Name), "NAME")),
     ];
-    header.extend(attrs.iter().map(|x| Cell::from(head(None, x.0))));
-    header.push(Cell::from(head(Some(Sort::Name), "NAME")));
 
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |x| x.as_secs() as i64);
     let total = cur.size.max(1) as f64;
@@ -538,25 +584,69 @@ impl App {
         _ => Span::default(),
       };
 
-      let ls = [fmt_mode(x.mode), self.owners[&x.uid].clone(), fmt_date(x.mtime, now)];
-      let mut cells = vec![
-        Cell::from(Line::from(size).right_aligned()),
-        Cell::from(Line::from(pct).right_aligned()),
-        Cell::from(Line::from(items).right_aligned()),
-      ];
-      cells.extend(ls.into_iter().skip(skip).map(|x| Cell::from(dim(x))));
-      cells.push(Cell::from(Line::from(vec![text(label(x)), note])));
-      Row::new(cells)
+      let when = if x.other_fs { dim("-") } else { dim(fmt_age(x.mtime, now)) };
+      Row::new(shown(
+        [
+          Cell::from(Line::from(items).right_aligned()),
+          Cell::from(Line::from(when).right_aligned()),
+          Cell::from(Line::from(pct).right_aligned()),
+          Cell::from(Line::from(size).right_aligned()),
+          Cell::from(Line::from(vec![text(label(x)), note])),
+        ],
+        age,
+      ))
     });
 
-    let widths = WIDTHS.iter().chain(attrs.iter().map(|x| &x.1)).map(|&w| Constraint::Length(w));
-    let widths: Vec<_> = widths.chain([Constraint::Fill(1)]).collect();
+    let widths: Vec<_> =
+      shown(WIDTHS, age).map(Constraint::Length).chain([Constraint::Fill(1)]).collect();
     let cols = Layout::horizontal(&widths).spacing(1).split(Rect { height: 1, ..area });
-    let name = (Sort::Name, cols[cols.len() - 1]);
-    self.hits.heads =
-      vec![(Sort::Size, cols[0]), (Sort::Size, cols[1]), (Sort::Items, cols[2]), name];
-    f.render_widget(Table::new(rows, widths).header(Row::new(header)), area);
+    let sorts = [Some(Sort::Items), None, Some(Sort::Size), Some(Sort::Size), Some(Sort::Name)];
+    let heads = shown(sorts, age).zip(cols.iter()).filter_map(|(x, &r)| Some((x?, r)));
+    self.hits.heads = heads.collect();
+    f.render_widget(Table::new(rows, widths).header(Row::new(shown(header, age))), area);
   }
+}
+
+/// `cols` without AGE, the second, when it gave way to the name.
+fn shown<T>(cols: impl IntoIterator<Item = T>, age: bool) -> impl Iterator<Item = T> {
+  cols.into_iter().enumerate().filter(move |x| age || x.0 != 1).map(|x| x.1)
+}
+
+/// The info window, styled as the delete dialog: the entry's path and size, then what was read of
+/// it when the window opened, and for a folder its newest change inside. Returns where it is.
+fn draw_info(f: &mut Frame, tree: &Tree, root: &Path, info: &Info) -> Rect {
+  let x = &tree.nodes[info.id];
+  let path = tilde(&tree.path(root, info.id));
+  let mut lines = vec![("Path", text(path)), ("Size", text(fmt_size(x.size)))];
+  if x.is_dir {
+    lines.push(("Items", text(fmt_count(x.items))));
+  }
+
+  lines.extend(info.lines.iter().cloned());
+  if x.is_dir {
+    lines.push(("Newest inside", text(fmt_time(x.mtime))));
+  }
+
+  let w = 60.min(f.area().width.saturating_sub(4));
+  // 6 cells of borders and padding, 14 of labels as wide as `Newest inside` and a blank
+  let room = usize::from(w).saturating_sub(20);
+  let lines: Vec<_> = lines
+    .into_iter()
+    .map(|(k, v)| {
+      let v = Span::styled(shorten(&v.content, room), v.style);
+      Line::from(vec![faint(format!("{k:<14}")), v])
+    })
+    .collect();
+
+  let name = shorten_end(&label(x), usize::from(w).saturating_sub(6));
+  let block = frame()
+    .title(left(vec![heading(name)]))
+    .title_bottom(right(hints(&[("esc", "close")])))
+    .padding(Padding::new(2, 2, 1, 1));
+  let area = centered(f.area(), w, (lines.len() as u16 + 4).min(f.area().height));
+  f.render_widget(Clear, area);
+  f.render_widget(Paragraph::new(lines).block(block), area);
+  area
 }
 
 /// The dialog before a delete, as macmon's popups: the entry, its path and size, Yes and No
@@ -841,6 +931,22 @@ fn disk_space(path: &Path) -> Option<(u64, u64)> {
   Some((st.f_bavail as u64 * unit, st.f_blocks as u64 * unit))
 }
 
+/// The name of group `gid`, or the number when it has none.
+fn group_name(gid: u32) -> String {
+  let mut buf = vec![0; 16 * 1024];
+  // SAFETY: group is plain data, all zeros is a valid value
+  let mut gr: libc::group = unsafe { std::mem::zeroed() };
+  let mut found = std::ptr::null_mut();
+  // SAFETY: the pointers are valid for the call and `buf.len()` is the size of `buf`
+  let rc = unsafe { libc::getgrgid_r(gid, &mut gr, buf.as_mut_ptr(), buf.len(), &mut found) };
+  if rc != 0 || found.is_null() {
+    return gid.to_string();
+  }
+
+  // SAFETY: on success the name is a NUL-terminated string in `buf`
+  unsafe { CStr::from_ptr(gr.gr_name) }.to_string_lossy().into_owned()
+}
+
 /// The name of user `uid`, or the number when it has none.
 fn user_name(uid: u32) -> String {
   let mut buf = vec![0; 16 * 1024];
@@ -912,7 +1018,7 @@ fn fmt_count(n: u64) -> String {
 
 /// Type and permissions as `ls -l` shows them: `drwxr-xr-x`, `lrwxr-xr-x`; setuid, setgid and
 /// sticky turn the x into `s` or `t`, or `S` or `T` without it.
-fn fmt_mode(mode: u16) -> String {
+fn fmt_mode(mode: u32) -> String {
   let mode = mode as libc::mode_t;
   let kind = match mode & libc::S_IFMT {
     libc::S_IFDIR => 'd',
@@ -942,18 +1048,26 @@ fn fmt_mode(mode: u16) -> String {
   out
 }
 
-/// Modification time `t` in local time as `ls -l` shows it: `Dec 13 01:13` within the six months
-/// before `now`, `Dec 13  2025` otherwise.
-fn fmt_date(t: i64, now: i64) -> String {
+/// How long before `now` time `t` was, in at most 4 cells: `now` under an hour and for a time
+/// ahead, then `5h`, `12d`, `11mo`, `3y`.
+fn fmt_age(t: i64, now: i64) -> String {
+  match now.saturating_sub(t) {
+    x if x < HOUR => "now".into(),
+    x if x < DAY => format!("{}h", x / HOUR),
+    x if x < 2 * MONTH => format!("{}d", x / DAY),
+    x if x < 2 * YEAR => format!("{}mo", x / MONTH),
+    x => format!("{}y", x / YEAR),
+  }
+}
+
+/// Time `t` in local time to the minute: `2026-12-07 19:24`.
+fn fmt_time(t: i64) -> String {
   // SAFETY: tm is plain data, all zeros is a valid value
   let mut tm: libc::tm = unsafe { std::mem::zeroed() };
   // SAFETY: both pointers are valid for the call
   unsafe { libc::localtime_r(&t, &mut tm) };
-  let (mon, day) = (MONTHS[tm.tm_mon as usize], tm.tm_mday);
-  match now - t {
-    0..SIX_MONTHS => format!("{mon} {day:>2} {:02}:{:02}", tm.tm_hour, tm.tm_min),
-    _ => format!("{mon} {day:>2}  {}", tm.tm_year + 1900),
-  }
+  let (year, mon, day) = (tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
+  format!("{year}-{mon:02}-{day:02} {:02}:{:02}", tm.tm_hour, tm.tm_min)
 }
 
 #[cfg(test)]
@@ -964,7 +1078,7 @@ mod tests {
   use ratatui::backend::TestBackend;
 
   use super::*;
-  use crate::scan::tests::{scan, tmp};
+  use crate::scan::tests::{scan, set_mtime, tmp};
 
   fn app(dir: &Path) -> App {
     App::new(dir.to_path_buf(), scan(dir))
@@ -990,6 +1104,17 @@ mod tests {
   fn click(app: &mut App, kind: MouseEventKind, at: Position) -> Action {
     let modifiers = KeyModifiers::NONE;
     app.handle_mouse(MouseEvent { kind, column: at.x, row: at.y, modifiers })
+  }
+
+  /// Seconds since the epoch of a local time, so a test holds in any time zone.
+  fn local(year: i32, mon: i32, day: i32, hour: i32, min: i32) -> i64 {
+    // SAFETY: tm is plain data, all zeros is a valid value
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    (tm.tm_year, tm.tm_mon, tm.tm_mday, tm.tm_hour, tm.tm_min) =
+      (year - 1900, mon - 1, day, hour, min);
+    tm.tm_isdst = -1;
+    // SAFETY: `tm` is a valid place to read and write
+    unsafe { libc::mktime(&mut tm) }
   }
 
   fn screen(app: &mut App, width: u16) -> String {
@@ -1167,7 +1292,7 @@ mod tests {
     let shown = screen(&mut a, 160);
     assert!(shown.contains("folder/"), "{shown}");
     assert!(shown.contains("link → folder/data"), "{shown}");
-    assert!(shown.contains("SIZE ↓     %   ITEMS PERMS      OWNER"), "{shown}");
+    assert!(shown.contains("  ITEMS  AGE     % SIZE ↓ NAME"), "{shown}");
     assert!(shown.contains(&format!("dudl v{} ─╮", env!("CARGO_PKG_VERSION"))), "{shown}");
     assert!(shown.contains(" free · scan 0."), "{shown}");
     assert!(shown.contains("copy | delete | sort | rescan | quit ─╯"), "{shown}");
@@ -1187,41 +1312,114 @@ mod tests {
   }
 
   #[test]
-  fn shows_attributes_like_ls_and_gives_them_way_when_narrow() {
-    let dir = tmp("attrs");
-    fs::create_dir(dir.join("folder")).unwrap();
-    fs::set_permissions(dir.join("folder"), fs::Permissions::from_mode(0o755)).unwrap();
-    let mtime = fs::metadata(dir.join("folder")).unwrap().mtime();
+  fn puts_the_size_next_to_the_name_and_drops_age_when_narrow() {
+    let dir = tmp("age");
+    fs::create_dir_all(dir.join("old/a")).unwrap();
+    fs::create_dir_all(dir.join("fresh/b/c")).unwrap();
+    fs::write(dir.join("old/a/file"), b"x").unwrap();
+    fs::write(dir.join("fresh/b/c/file"), b"x").unwrap();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    for x in ["old/a/file", "old/a", "old", "fresh/b/c", "fresh/b", "fresh"] {
+      set_mtime(&dir.join(x), now - 5 * 366 * 86_400);
+    }
+
+    set_mtime(&dir.join("fresh/b/c/file"), now - 3 * 86_400);
 
     let mut a = app(&dir);
-    // SAFETY: geteuid takes nothing and cannot fail
-    let me = user_name(unsafe { libc::geteuid() });
-    let w = me.chars().count().max(5);
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
-    let (owner, date) = (format!("{:w$} ", "OWNER"), fmt_date(mtime, now));
-    let (me, perms) = (format!("{me:w$} "), "drwxr-xr-x ");
-
-    // 4 cells of borders and margins, 21 of SIZE % ITEMS, 30 kept for NAME
+    // 4 cells of borders and margins, 26 of ITEMS AGE % SIZE, 30 kept for NAME
     let cases = [
-      (80 + w, format!("ITEMS PERMS      {owner}MODIFIED     NAME"), format!("{perms}{me}{date}")),
-      (79 + w, format!("ITEMS {owner}MODIFIED     NAME"), format!("0 {me}{date}")),
-      (68 + w, "ITEMS MODIFIED     NAME".into(), format!("0 {date}")),
-      (67, "ITEMS NAME".into(), "0".into()),
+      (60, "  ITEMS  AGE     % SIZE ↓ NAME", vec!["2", "5y"], vec!["3", "3d"]),
+      (59, "  ITEMS     % SIZE ↓ NAME", vec!["2"], vec!["3"]),
     ];
-    for (width, head, row) in cases {
-      let shown = screen(&mut a, width as u16);
+    for (width, head, old, fresh) in cases {
+      let shown = screen(&mut a, width);
       let lines: Vec<String> =
-        shown.chars().collect::<Vec<_>>().chunks(width).map(String::from_iter).collect();
-      assert!(lines[1].contains(&head), "{width}: {}", lines[1]);
-      assert!(lines[2].contains(&format!(" {row} folder/ ")), "{width}: {}", lines[2]);
+        shown.chars().collect::<Vec<_>>().chunks(width.into()).map(String::from_iter).collect();
+      assert!(lines[1].contains(head), "{width}: {}", lines[1]);
+
+      // the first cells, then % and SIZE, then the name
+      for (name, want) in [("old/", old), ("fresh/", fresh)] {
+        let row = lines.iter().find(|x| x.contains(name)).unwrap();
+        let cells: Vec<_> = row.split_whitespace().skip(1).collect();
+        assert_eq!((&cells[..want.len()], cells[want.len() + 2]), (&want[..], name), "{row}");
+      }
 
       let cell = |r: Rect| {
         lines[r.y as usize].chars().skip(r.x.into()).take(r.width.into()).collect::<String>()
       };
-      let heads: Vec<_> = a.hits.heads.iter().map(|x| cell(x.1).trim().to_string()).collect();
-      assert_eq!(heads, ["SIZE ↓", "%", "ITEMS", "NAME"], "{width}");
+      let heads: Vec<_> =
+        a.hits.heads.iter().map(|&(x, r)| format!("{x:?} {}", cell(r).trim())).collect();
+      assert_eq!(heads, ["Items ITEMS", "Size %", "Size SIZE ↓", "Name NAME"], "{width}");
     }
 
+    // AGE does not sort
+    screen(&mut a, 60);
+    let left = MouseEventKind::Down(MouseButton::Left);
+    click(&mut a, left, Position::new(12, 1));
+    assert_eq!(a.sort, Sort::Size);
+    fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn shows_info_on_a_folder_a_file_and_a_symlink() {
+    let dir = tmp("info");
+    fs::create_dir(dir.join("folder")).unwrap();
+    fs::write(dir.join("folder/file"), vec![1; 10_000]).unwrap();
+    std::os::unix::fs::symlink("folder/file", dir.join("link")).unwrap();
+    fs::set_permissions(dir.join("folder/file"), fs::Permissions::from_mode(0o640)).unwrap();
+    fs::set_permissions(dir.join("folder"), fs::Permissions::from_mode(0o755)).unwrap();
+    set_mtime(&dir.join("folder/file"), local(2025, 3, 3, 9, 5) as u64);
+    set_mtime(&dir.join("folder"), local(2024, 1, 2, 3, 4) as u64);
+    let meta = fs::metadata(dir.join("folder/file")).unwrap();
+    let (owner, group) = (user_name(meta.uid()), group_name(meta.gid()));
+    let path = format!("info-{}/folder", std::process::id());
+
+    let mut a = app(&dir);
+    press(&mut a, &[KeyCode::Char('s'), KeyCode::Char('i')]);
+    let shown = screen(&mut a, 80);
+    let folder = [
+      "─ folder/ ",
+      &format!("{path} "),
+      "Items         1",
+      "Permissions   drwxr-xr-x",
+      &format!("Owner         {owner}"),
+      &format!("Group         {group}"),
+      "Modified      2024-01-02 03:04",
+      "Newest inside 2025-03-03 09:05",
+      "esc close",
+    ];
+    for want in folder {
+      assert!(shown.contains(want), "{want}: {shown}");
+    }
+
+    press(&mut a, &[KeyCode::Esc]);
+    assert!(a.info.is_none() && !screen(&mut a, 80).contains("Permissions"));
+
+    press(&mut a, &[KeyCode::Enter, KeyCode::Char('i')]);
+    let shown = screen(&mut a, 80);
+    let size = format!("Size          {}", fmt_size(meta.blocks() * 512));
+    for want in ["─ file ", &size, "Permissions   -rw-r-----", "2025-03-03 09:05"] {
+      assert!(shown.contains(want), "{want}: {shown}");
+    }
+
+    assert!(!shown.contains("Items") && !shown.contains("Newest") && !shown.contains("Target"));
+    assert_eq!(press(&mut a, &[KeyCode::Char('q')]), Action::None);
+    assert!(a.info.is_none());
+
+    // the Cyrillic key of `i`
+    press(&mut a, &[KeyCode::Left, KeyCode::Down, KeyCode::Char('ш')]);
+    let shown = screen(&mut a, 80);
+    assert!(shown.contains("─ link ") && shown.contains("Permissions   l"), "{shown}");
+    assert!(shown.contains("Target        folder/file"), "{shown}");
+
+    let (left, inside) = (MouseEventKind::Down(MouseButton::Left), a.hits.info.as_position());
+    click(&mut a, left, inside);
+    assert!(a.info.is_some());
+    click(&mut a, left, Position::new(0, 0));
+    assert!(a.info.is_none());
+
+    press(&mut a, &[KeyCode::Char('i'), KeyCode::Char('i')]);
+    assert!(a.info.is_none());
     fs::remove_dir_all(&dir).unwrap();
   }
 
@@ -1244,31 +1442,26 @@ mod tests {
   }
 
   #[test]
-  fn formats_dates_like_ls() {
-    // from a local time, so the test holds in any time zone
-    let local = |year, mon, day, hour, min| {
-      // SAFETY: tm is plain data, all zeros is a valid value
-      let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-      (tm.tm_year, tm.tm_mon, tm.tm_mday, tm.tm_hour, tm.tm_min) =
-        (year - 1900, mon - 1, day, hour, min);
-      tm.tm_isdst = -1;
-      // SAFETY: `tm` is a valid place to read and write
-      unsafe { libc::mktime(&mut tm) }
-    };
-
-    let t = local(2025, 12, 13, 1, 13);
-    let dates = [
-      (t, t, "Dec 13 01:13"),
-      (t, t + SIX_MONTHS - 1, "Dec 13 01:13"),
-      (t, t + SIX_MONTHS, "Dec 13  2025"),
-      // in the future
-      (t, t - 60, "Dec 13  2025"),
-      (local(2025, 12, 3, 9, 5), t, "Dec  3 09:05"),
-      (local(2020, 3, 3, 9, 5), t, "Mar  3  2020"),
+  fn formats_ages_and_times() {
+    let now = 2_000_000_000;
+    let ages = [
+      (-60, "now"),
+      (HOUR - 1, "now"),
+      (HOUR, "1h"),
+      (DAY - 1, "23h"),
+      (DAY, "1d"),
+      (2 * MONTH - 1, "60d"),
+      (2 * MONTH, "2mo"),
+      (2 * YEAR - 1, "23mo"),
+      (2 * YEAR, "2y"),
+      (100 * YEAR, "100y"),
     ];
-    for (x, now, want) in dates {
-      assert_eq!(fmt_date(x, now), want, "{}", now - x);
+    for (age, want) in ages {
+      assert_eq!(fmt_age(now - age, now), want, "{age}");
     }
+
+    assert_eq!(fmt_time(local(2026, 12, 7, 19, 24)), "2026-12-07 19:24");
+    assert_eq!(fmt_time(local(2020, 3, 3, 9, 5)), "2020-03-03 09:05");
   }
 
   #[test]

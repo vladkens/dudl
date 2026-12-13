@@ -25,10 +25,8 @@ pub struct Node {
   pub items: u64,
   pub parent: usize,
   pub kids: Vec<usize>,
-  /// Type and permission bits, as `st_mode`.
-  pub mode: u16,
-  pub uid: u32,
-  /// Modification time, in seconds since the epoch.
+  /// Modification time in seconds since the epoch; of a folder, the newest of its own and of
+  /// everything found inside so far.
   pub mtime: i64,
   pub is_dir: bool,
   /// A symlink, not followed.
@@ -62,6 +60,15 @@ impl Tree {
       x.size = x.size.saturating_add_signed(size);
       x.items = x.items.saturating_add_signed(items);
       id = x.parent;
+    }
+  }
+
+  /// Raises the newest change of `id` and every folder above it to `mtime`.
+  fn touch(&mut self, mut id: usize, mtime: i64) {
+    // a folder is never older than anything inside it, so the walk stops at the first as new
+    while id != NONE && self.nodes[id].mtime < mtime {
+      self.nodes[id].mtime = mtime;
+      id = self.nodes[id].parent;
     }
   }
 
@@ -168,8 +175,6 @@ impl Scan {
       items: 0,
       parent: NONE,
       kids: vec![],
-      mode: meta.mode() as u16,
-      uid: meta.uid(),
       mtime: meta.mtime(),
       is_dir: true,
       is_link: false,
@@ -219,7 +224,7 @@ impl Scan {
       _ if stale => {}
       Err(_) => tree.nodes[id].err = true,
       Ok(entries) => {
-        let (mut size, items) = (0, entries.len() as i64);
+        let (mut size, mut newest, items) = (0, i64::MIN, entries.len() as i64);
         for (mut x, key) in entries {
           let kid = tree.nodes.len();
           x.parent = id;
@@ -232,11 +237,13 @@ impl Scan {
           }
 
           size += x.size;
+          newest = newest.max(x.mtime);
           tree.nodes[id].kids.push(kid);
           tree.nodes.push(x);
         }
 
         tree.add(id, size as i64, items);
+        tree.touch(id, newest);
       }
     }
 
@@ -288,8 +295,6 @@ impl Job {
         items: 0,
         parent: NONE,
         kids: vec![],
-        mode: x.mode,
-        uid: x.uid,
         mtime: x.mtime,
         is_dir: x.is_dir,
         is_link: x.is_link,
@@ -332,8 +337,6 @@ struct Entry {
   links: u64,
   /// Allocated bytes.
   size: u64,
-  mode: u16,
-  uid: u32,
   mtime: i64,
   /// A folder another filesystem is mounted on.
   mount: bool,
@@ -353,8 +356,6 @@ fn read_dir(path: &Path) -> io::Result<Vec<Entry>> {
       ino: meta.ino(),
       links: meta.nlink(),
       size: meta.blocks() * 512,
-      mode: meta.mode() as u16,
-      uid: meta.uid(),
       mtime: meta.mtime(),
       mount: false,
     });
@@ -400,8 +401,6 @@ fn read_dir(path: &Path) -> io::Result<Vec<Entry>> {
       | libc::ATTR_CMN_DEVID
       | libc::ATTR_CMN_OBJTYPE
       | libc::ATTR_CMN_MODTIME
-      | libc::ATTR_CMN_OWNERID
-      | libc::ATTR_CMN_ACCESSMASK
       | libc::ATTR_CMN_FILEID,
     volattr: 0,
     dirattr: libc::ATTR_DIR_MOUNTSTATUS | libc::ATTR_DIR_ALLOCSIZE,
@@ -451,8 +450,6 @@ fn read_dir(path: &Path) -> io::Result<Vec<Entry>> {
           ino: 0,
           links: 1,
           size: 0,
-          mode: 0,
-          uid: 0,
           mtime: 0,
           mount: false,
         };
@@ -476,14 +473,6 @@ fn read_dir(path: &Path) -> io::Result<Vec<Entry>> {
         // a timespec: seconds, then nanoseconds
         if cmn & libc::ATTR_CMN_MODTIME != 0 {
           e.mtime = i64::from_ne_bytes(take(buf, next(16)));
-        }
-
-        if cmn & libc::ATTR_CMN_OWNERID != 0 {
-          e.uid = u32::from_ne_bytes(take(buf, next(4)));
-        }
-
-        if cmn & libc::ATTR_CMN_ACCESSMASK != 0 {
-          e.mode = u32::from_ne_bytes(take(buf, next(4))) as u16;
         }
 
         if cmn & libc::ATTR_CMN_FILEID != 0 {
@@ -554,6 +543,12 @@ pub(crate) mod tests {
     fs::symlink_metadata(path).unwrap().blocks() * 512
   }
 
+  /// Sets the modification time of the file or folder at `path`, in seconds since the epoch.
+  pub(crate) fn set_mtime(path: &Path, secs: u64) {
+    let f = fs::File::open(path).unwrap();
+    f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(secs)).unwrap();
+  }
+
   fn find<'a>(tree: &'a Tree, id: usize, name: &str) -> &'a Node {
     tree.nodes[id].kids.iter().map(|&k| &tree.nodes[k]).find(|x| x.name == name).unwrap()
   }
@@ -600,24 +595,40 @@ pub(crate) mod tests {
   }
 
   #[test]
-  fn reads_modes_owners_and_times() {
-    let dir = tmp("attrs");
-    fs::create_dir(dir.join("dir")).unwrap();
-    fs::write(dir.join("setuid"), b"x").unwrap();
-    fs::set_permissions(dir.join("setuid"), fs::Permissions::from_mode(0o4755)).unwrap();
-    let f = fs::File::options().write(true).open(dir.join("setuid")).unwrap();
-    f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000)).unwrap();
-    std::os::unix::fs::symlink("dir", dir.join("sym")).unwrap();
+  fn keeps_the_newest_change_inside_a_folder() {
+    let dir = tmp("mtime");
+    fs::create_dir_all(dir.join("a/b/c")).unwrap();
+    fs::create_dir(dir.join("old")).unwrap();
+    for x in ["a/b/c/new", "a/b/old", "old/file"] {
+      fs::write(dir.join(x), b"x").unwrap();
+    }
+
+    for x in ["a/b/old", "a/b/c", "a/b", "a", "old/file", "old"] {
+      set_mtime(&dir.join(x), 1_000_000_000);
+    }
+
+    set_mtime(&dir.join("a/b/c/new"), 1_500_000_000);
 
     let sc = scan(&dir);
     let tree = sc.tree();
-    for name in ["dir", "setuid", "sym"] {
-      let (x, meta) = (find(&tree, 0, name), fs::symlink_metadata(dir.join(name)).unwrap());
-      let want = (meta.mode() as u16, meta.uid(), meta.mtime());
-      assert_eq!((x.mode, x.uid, x.mtime), want, "{name}");
+    let node = |path: &str| {
+      let kid =
+        |id: usize, name| tree.nodes[id].kids.iter().copied().find(|&k| tree.nodes[k].name == name);
+      &tree.nodes[path.split('/').fold(0, |id, name| kid(id, name).unwrap())]
+    };
+    for (path, want) in [
+      ("a", 1_500_000_000),
+      ("a/b", 1_500_000_000),
+      ("a/b/c", 1_500_000_000),
+      ("a/b/c/new", 1_500_000_000),
+      ("a/b/old", 1_000_000_000),
+      ("old", 1_000_000_000),
+      ("old/file", 1_000_000_000),
+    ] {
+      assert_eq!(node(path).mtime, want, "{path}");
     }
 
-    assert_eq!(find(&tree, 0, "setuid").mtime, 1_000_000_000);
+    assert!(tree.nodes[0].mtime >= 1_500_000_000);
     fs::remove_dir_all(&dir).unwrap();
   }
 
