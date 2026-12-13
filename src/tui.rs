@@ -397,8 +397,9 @@ impl App {
     match res {
       Ok(()) => {
         // less than the entry's size when a hard link to a file in it stays elsewhere
-        let before = tree.nodes[0].size;
+        let (before, parent) = (tree.nodes[0].size, tree.nodes[id].parent);
         tree.detach(id);
+        tree.retime(parent, path.parent().unwrap_or(&path));
         let freed = before.saturating_sub(tree.nodes[0].size);
         self.msg = faint(format!("Deleted {name}, freed {}", fmt_size(freed)));
       }
@@ -1159,6 +1160,9 @@ mod tests {
     fs::write(dir.join("junk/a"), vec![1; 100_000]).unwrap();
     fs::write(dir.join("junk/b"), vec![1; 100_000]).unwrap();
     fs::write(dir.join("keep"), b"x").unwrap();
+    for x in ["junk/a", "junk/b", "junk", "keep", ""] {
+      set_mtime(&dir.join(x), 1_000_000_000);
+    }
 
     let mut a = app(&dir);
     let before = a.scan.tree().nodes[0].size;
@@ -1177,6 +1181,8 @@ mod tests {
     let tree = a.scan.tree();
     assert_eq!(tree.nodes[0].items, 1);
     assert!(tree.nodes[0].size + 200_000 <= before);
+    // the delete changed the folder: its newest change is now
+    assert_eq!(tree.nodes[0].mtime, fs::metadata(&dir).unwrap().mtime());
     assert_eq!(
       a.msg.content,
       format!("Deleted junk/, freed {}", fmt_size(before - tree.nodes[0].size))

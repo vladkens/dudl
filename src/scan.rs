@@ -98,6 +98,17 @@ impl Tree {
     self.relink();
   }
 
+  /// Finds the newest change of folder `id` at `dir` and of every folder above it again, from
+  /// their own times and their entries': after a rescan or a delete it may have gone back.
+  pub fn retime(&mut self, mut id: usize, mut dir: &Path) {
+    while id != NONE {
+      let own = fs::symlink_metadata(dir).map_or(i64::MIN, |m| m.mtime());
+      let kids = self.nodes[id].kids.iter().map(|&k| self.nodes[k].mtime);
+      self.nodes[id].mtime = kids.fold(own, i64::max);
+      (id, dir) = (self.nodes[id].parent, dir.parent().unwrap_or(dir));
+    }
+  }
+
   /// The bytes new node `id` of hard-linked file `key` shows: all for its first link in the tree,
   /// 0 for the others.
   fn link(&mut self, key: Inode, id: usize, size: u64) -> u64 {
@@ -191,16 +202,7 @@ impl Scan {
   /// Empties folder `id` and scans it again at `path` in the background.
   pub fn rescan(self: &Arc<Self>, tree: &mut Tree, id: usize, path: PathBuf) -> io::Result<()> {
     tree.clear(id);
-
-    // the newest change inside is found again, from the folder up: a time may have gone back
-    let (mut x, mut dir) = (id, path.as_path());
-    while x != NONE {
-      let own = fs::symlink_metadata(dir).map_or(i64::MIN, |m| m.mtime());
-      let kids = tree.nodes[x].kids.iter().map(|&k| tree.nodes[k].mtime);
-      tree.nodes[x].mtime = kids.fold(own, i64::max);
-      (x, dir) = (tree.nodes[x].parent, dir.parent().unwrap_or(dir));
-    }
-
+    tree.retime(id, &path);
     let job = Arc::new(Job::new(&path)?);
     self.spawn(job, id, tree.nodes[id].epoch, path);
     Ok(())
