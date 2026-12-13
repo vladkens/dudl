@@ -454,8 +454,10 @@ impl App {
         let freed = before.saturating_sub(tree.nodes[0].size);
         self.msg = faint(format!("Deleted {name}, freed {}", fmt_size(freed)));
 
-        // the next entry takes its place, so the list stays where it was
+        // the next entry takes its place, so the list stays where it was; sorted first, as the
+        // bytes of a hard link can move to another entry
         if let Some(at) = at {
+          self.sort.apply(&mut tree, self.cur);
           self.select(&tree, at);
         }
       }
@@ -1379,6 +1381,12 @@ mod tests {
       (vec!["a".into(), "c".into(), "d".into()], "c".into())
     );
     assert_eq!(delete(&mut a, &[KeyCode::Down]), (vec!["a".into(), "c".into()], "c".into()));
+
+    // the other link of a deleted file gets its bytes and moves up into its place
+    fs::hard_link(dir.join("a"), dir.join("e")).unwrap();
+    let mut a = app(&dir);
+    let (names, sel) = delete(&mut a, &[KeyCode::Home]);
+    assert_eq!((names.len(), sel), (2, names[0].clone()));
     fs::remove_dir_all(&dir).unwrap();
   }
 
