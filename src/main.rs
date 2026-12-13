@@ -21,7 +21,7 @@ Keys:
   ← h Bksp   back              c       copy the path
   g G        first, last       s       sort by size, name, items
   i          info              r       rescan this folder
-  q          quit
+  q          quit              ?       keys and mouse
 
 Mouse: click a header to sort, a row to select, the selected folder to open;
 the wheel moves the selection.

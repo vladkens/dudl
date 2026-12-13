@@ -39,20 +39,32 @@ const TEXT: Color = Color::Reset;
 const KEY: Color = Color::Cyan;
 /// The selected row or button: one gray bar in the text color, faint and colored text included.
 const SELECTED: Style = Style::new().fg(TEXT).bg(Color::DarkGray).remove_modifier(Modifier::DIM);
-// Finder is macOS only
-const HINTS: &[(&str, &str)] = if cfg!(target_os = "macos") {
-  &[
-    ("i", "info"),
-    ("e", "finder"),
-    ("c", "copy"),
-    ("d", "delete"),
-    ("s", "sort"),
-    ("r", "rescan"),
-    ("q", "quit"),
-  ]
-} else {
-  &[("i", "info"), ("c", "copy"), ("d", "delete"), ("s", "sort"), ("r", "rescan"), ("q", "quit")]
-};
+const FOLDER: Color = Color::Blue;
+/// A value a row has none of: the items of a file, the size on another filesystem.
+const DASH: &str = "–";
+/// As in macmon: help first, then the keys used most; the rest is in the help window.
+const HINTS: &[(&str, &str)] = &[("?", ""), ("q", "quit"), ("d", "delete"), ("s", "sort")];
+/// The help window: keys and what they do; `e` is left out off macOS.
+const KEYS: &[(&str, &str)] = &[
+  ("↑↓ j k", "move"),
+  ("PgUp PgDn", "move a page"),
+  ("g G", "first, last"),
+  ("→ l Enter", "open a folder"),
+  ("← h Bksp", "back"),
+  ("d", "delete, after a confirmation"),
+  ("i", "info: owner, permissions, dates"),
+  ("e", "show in Finder"),
+  ("c", "copy the path"),
+  ("s", "sort by size, name, items"),
+  ("r", "rescan this folder"),
+  ("q", "quit"),
+  ("?", "this help"),
+];
+const MOUSE: &[(&str, &str)] = &[
+  ("click", "a header sorts, a row selects"),
+  ("click again", "opens the selected folder"),
+  ("wheel", "moves the selection"),
+];
 /// Columns after the margin: ITEMS, AGE, %, SIZE, then NAME in the rest, one blank cell between
 /// them; what decides is next to the name.
 const WIDTHS: [u16; 4] = [7, 4, 5, 6];
@@ -116,7 +128,8 @@ struct Hits {
   rows: Rect,
   yes: Rect,
   no: Rect,
-  info: Rect,
+  /// The open info or help window.
+  window: Rect,
 }
 
 /// The entry the info window shows, with what was read of it when the window opened.
@@ -150,6 +163,8 @@ struct App {
   took: Option<Duration>,
   hits: Hits,
   info: Option<Info>,
+  /// The help window is open.
+  help: bool,
 }
 
 impl App {
@@ -157,8 +172,8 @@ impl App {
     let disk = disk_space(&root);
     let (confirm, yes, msg, started, took) =
       (None, true, Span::default(), Some(Instant::now()), None);
-    let (cur, sel, top, offset, page, sort, hits, info) =
-      (0, NONE, true, 0, 10, Sort::Size, Hits::default(), None);
+    let (cur, sel, top, offset, page, sort, hits, info, help) =
+      (0, NONE, true, 0, 10, Sort::Size, Hits::default(), None, false);
     Self {
       root,
       scan,
@@ -176,6 +191,7 @@ impl App {
       took,
       hits,
       info,
+      help,
     }
   }
 
@@ -230,6 +246,14 @@ impl App {
       return Action::None;
     }
 
+    if self.help {
+      if let KeyCode::Char('?' | 'q') | KeyCode::Esc | KeyCode::Enter = code {
+        self.help = false;
+      }
+
+      return Action::None;
+    }
+
     let scan = self.scan.clone();
     let mut tree = scan.tree();
     self.refresh(&mut tree);
@@ -249,6 +273,7 @@ impl App {
       KeyCode::Left | KeyCode::Backspace | KeyCode::Char('h') | KeyCode::Esc => self.back(&tree),
       KeyCode::Char('d') | KeyCode::Delete => self.ask_delete(&tree),
       KeyCode::Char('i') => self.open_info(&tree),
+      KeyCode::Char('?') => self.help = true,
       KeyCode::Char('e') if cfg!(target_os = "macos") => return Action::Reveal(self.target(&tree)),
       KeyCode::Char('c') => {
         self.msg = faint("Copied");
@@ -263,8 +288,8 @@ impl App {
   }
 
   /// A click on a header sorts by it, on a row selects it, on the selected row opens it; the
-  /// wheel moves the selection; in the dialog a click presses a button, outside the info window
-  /// it closes it.
+  /// wheel moves the selection; in the dialog a click presses a button, outside the info or help
+  /// window it closes it.
   fn handle_mouse(&mut self, m: MouseEvent) -> Action {
     let at = Position::new(m.column, m.row);
     let wheel = match m.kind {
@@ -286,9 +311,9 @@ impl App {
       return Action::None;
     }
 
-    if self.info.is_some() {
-      if wheel == 0 && !self.hits.info.contains(at) {
-        self.info = None;
+    if self.info.is_some() || self.help {
+      if wheel == 0 && !self.hits.window.contains(at) {
+        (self.info, self.help) = (None, false);
       }
 
       return Action::None;
@@ -429,40 +454,58 @@ impl App {
     }
 
     let area = f.area();
-    let cur = &tree.nodes[self.cur];
-    // as in macmon: the folder left with its totals dim, `dudl vX` right; the version gives way
-    // first
-    let info = format!(" · {} · {} items", fmt_size(cur.size), fmt_count(cur.items));
-    let version = format!("{} v{}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
-    let path = tilde(&tree.path(&self.root, self.cur));
     let width = area.width as usize;
-    let need = 8 + path.chars().count() + info.chars().count() + version.chars().count();
-    let version = if need <= width { version } else { String::new() };
-    let room = width.saturating_sub(8 + info.chars().count() + version.chars().count());
-    let path = shorten(&path, room);
 
-    // the status gives way to the hints, with a dash between them: `╰─ status ─ hints ─╯`
-    let hints = hints(HINTS);
-    let room = width.saturating_sub(9 + hints.iter().map(Span::width).sum::<usize>());
-    let status = match self.started {
-      _ if !self.msg.content.is_empty() => self.msg.clone(),
+    // top left what stays while one moves: the free space and the scan, or a message; `dudl vX`
+    // top right, as in macmon. The version gives way first, then the free space, so the scan time
+    // stays whole
+    let scan = match self.started {
       Some(t) => {
         let spin = SPINNER[(t.elapsed().as_millis() / 100) as usize % SPINNER.len()];
-        faint(format!("{spin} scanning {:.1} s", t.elapsed().as_secs_f64()))
+        dim(format!("{spin} scanning {:.1} s", t.elapsed().as_secs_f64()))
       }
-      None => {
-        let free = self.disk.map(|(free, _)| format!("{} free", fmt_size(free)));
-        let took = self.took.map(|x| format!("scan {:.1} s", x.as_secs_f64()));
-        let both = free.iter().chain(&took).cloned().collect::<Vec<_>>().join(" · ");
-        // the scan time stays whole when both don't fit
-        faint(if both.chars().count() <= room { both } else { took.or(free).unwrap_or_default() })
-      }
+      None => dim(format!("scan {:.1} s", self.took.unwrap_or_default().as_secs_f64())),
     };
 
-    let mut block = frame().title(left(vec![text(path), dim(info)])).title_bottom(right(hints));
-    if room >= 8 && !status.content.is_empty() {
-      let status = Span::styled(shorten_end(&status.content, room), status.style);
-      block = block.title_bottom(left(vec![status]));
+    let mut top = match self.disk {
+      _ if !self.msg.content.is_empty() => vec![self.msg.clone()],
+      Some((free, total)) => {
+        vec![
+          text(format!("{} free", fmt_size(free))),
+          dim(format!(" of {} · ", fmt_size(total))),
+          scan,
+        ]
+      }
+      None => vec![scan],
+    };
+
+    let version = format!("{} v{}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+    let need = 8 + top.iter().map(Span::width).sum::<usize>();
+    let version = if need + version.chars().count() <= width { version } else { String::new() };
+    let room = width.saturating_sub(8 + version.chars().count());
+    if top.iter().map(Span::width).sum::<usize>() > room {
+      top = top.split_off(top.len() - 1);
+    }
+
+    // bottom left the folder with its totals, where the eye is in a terminal: the totals give way
+    // to the hints, then the path keeps its end, as `╰─ path ─ hints ─╯`
+    let hints = hints(HINTS);
+    let low = width.saturating_sub(9 + hints.iter().map(Span::width).sum::<usize>());
+    let cur = &tree.nodes[self.cur];
+    let path = tilde(&tree.path(&self.root, self.cur));
+    let totals = format!(" · {} · {} items", fmt_size(cur.size), fmt_count(cur.items));
+    let here = match path.chars().count() + totals.chars().count() <= low {
+      true => vec![text(path), dim(totals)],
+      false => vec![text(shorten(&path, low))],
+    };
+
+    let mut block = frame().title_bottom(right(hints));
+    if room >= 8 {
+      block = block.title(left(fit(top, room)));
+    }
+
+    if low >= 8 {
+      block = block.title_bottom(left(here));
     }
 
     if !version.is_empty() {
@@ -495,12 +538,12 @@ impl App {
       f.buffer_mut().set_style(row, SELECTED);
     }
 
-    // over the right border: `↑` and `↓` at the ends, the thumb between them
+    // over the right border: the thumb alone
     if kids.len() > h && h >= 3 {
       let mut state = ScrollbarState::new(kids.len() - h + 1).position(self.offset);
       let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
-        .begin_symbol(Some("↑"))
-        .end_symbol(Some("↓"))
+        .begin_symbol(None)
+        .end_symbol(None)
         .track_symbol(None)
         .thumb_symbol("┃")
         .style(BORDER)
@@ -514,7 +557,11 @@ impl App {
     }
 
     if let Some(info) = &self.info {
-      self.hits.info = draw_info(f, &tree, &self.root, info);
+      self.hits.window = draw_info(f, &tree, &self.root, info);
+    }
+
+    if self.help {
+      self.hits.window = draw_help(f);
     }
   }
 
@@ -558,7 +605,7 @@ impl App {
       let x = &tree.nodes[id];
       let share = x.size as f64 / total;
       let (size, pct) = match x.size {
-        _ if x.other_fs => (dim("-"), dim("-")),
+        _ if x.other_fs => (dim(DASH), dim(DASH)),
         0 => (dim("0B"), dim("0.0")),
         _ => {
           let color = gradient(share);
@@ -570,7 +617,7 @@ impl App {
       };
 
       let items = match x.items {
-        _ if !x.is_dir || x.other_fs => Span::default(),
+        _ if !x.is_dir || x.other_fs => dim(DASH),
         0 => dim("0"),
         n => text(fmt_count(n)),
       };
@@ -587,14 +634,15 @@ impl App {
         _ => Span::default(),
       };
 
-      let when = if x.other_fs { dim("-") } else { dim(fmt_age(x.mtime, now)) };
+      let when = if x.other_fs { dim(DASH) } else { dim(fmt_age(x.mtime, now)) };
+      let name = if x.is_dir { Span::styled(label(x), FOLDER) } else { text(label(x)) };
       Row::new(shown(
         [
           Cell::from(Line::from(items).right_aligned()),
           Cell::from(Line::from(when).right_aligned()),
           Cell::from(Line::from(pct).right_aligned()),
           Cell::from(Line::from(size).right_aligned()),
-          Cell::from(Line::from(vec![text(label(x)), note])),
+          Cell::from(Line::from(vec![name, note])),
         ],
         age,
       ))
@@ -644,6 +692,26 @@ fn draw_info(f: &mut Frame, tree: &Tree, root: &Path, info: &Info) -> Rect {
   let name = shorten_end(&label(x), usize::from(w).saturating_sub(6));
   let block = frame()
     .title(left(vec![heading(name)]))
+    .title_bottom(right(hints(&[("esc", "close")])))
+    .padding(Padding::new(2, 2, 1, 1));
+  let area = centered(f.area(), w, (lines.len() as u16 + 4).min(f.area().height));
+  f.render_widget(Clear, area);
+  f.render_widget(Paragraph::new(lines).block(block), area);
+  area
+}
+
+/// The help window (`?`): the keys, then the mouse. Returns where it is.
+fn draw_help(f: &mut Frame) -> Rect {
+  let keys = KEYS.iter().filter(|x| x.0 != "e" || cfg!(target_os = "macos"));
+  let mut lines: Vec<_> =
+    keys.map(|&(k, what)| Line::from(vec![key(format!("{k:<12}")), text(what)])).collect();
+  lines.push(Line::default());
+  lines
+    .extend(MOUSE.iter().map(|&(k, what)| Line::from(vec![faint(format!("{k:<12}")), text(what)])));
+
+  let w = 50.min(f.area().width.saturating_sub(4));
+  let block = frame()
+    .title(left(vec![heading("Keys")]))
     .title_bottom(right(hints(&[("esc", "close")])))
     .padding(Padding::new(2, 2, 1, 1));
   let area = centered(f.area(), w, (lines.len() as u16 + 4).min(f.area().height));
@@ -833,7 +901,7 @@ fn centered(area: Rect, w: u16, h: u16) -> Rect {
 }
 
 /// Key hints joined by a dim `|`: a letter key is lit inside its label (`quit`), other keys go
-/// before it.
+/// before it, a key without a label stands alone (`?`).
 fn hints(items: &[(&'static str, &'static str)]) -> Vec<Span<'static>> {
   let mut spans = vec![];
   for (i, &(k, label)) in items.iter().enumerate() {
@@ -842,6 +910,7 @@ fn hints(items: &[(&'static str, &'static str)]) -> Vec<Span<'static>> {
     }
 
     match label.find(k) {
+      _ if label.is_empty() => spans.push(key(k)),
       Some(at) if k.len() == 1 => {
         spans.extend([faint(&label[..at]), key(k), faint(&label[at + 1..])])
       }
@@ -898,6 +967,24 @@ fn latin(c: char) -> char {
     Some((_, x)) => x,
     None => c,
   }
+}
+
+/// `spans` in at most `room` cells: the one that doesn't fit ends in `…`, the rest is left out.
+fn fit(spans: Vec<Span<'static>>, room: usize) -> Vec<Span<'static>> {
+  let mut left = room;
+  let mut out = vec![];
+  for x in spans {
+    let n = x.content.chars().count();
+    if n > left {
+      out.push(Span::styled(shorten_end(&x.content, left), x.style));
+      break;
+    }
+
+    left -= n;
+    out.push(x);
+  }
+
+  out
 }
 
 /// The end of `text` in at most `room` chars: the end of a path matters more than its start.
@@ -1121,7 +1208,11 @@ mod tests {
   }
 
   fn screen(app: &mut App, width: u16) -> String {
-    let mut term = Terminal::new(TestBackend::new(width, 12)).unwrap();
+    screen_of(app, width, 12)
+  }
+
+  fn screen_of(app: &mut App, width: u16, height: u16) -> String {
+    let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
     term.draw(|f| app.draw(f)).unwrap();
     term.backend().buffer().content.iter().map(|x| x.symbol()).collect()
   }
@@ -1299,19 +1390,38 @@ mod tests {
     let mut a = app(&dir);
     let shown = screen(&mut a, 160);
     assert!(shown.contains("folder/"), "{shown}");
-    assert!(shown.contains("link → folder/data"), "{shown}");
-    assert!(shown.contains("  ITEMS  AGE     % SIZE ↓ NAME"), "{shown}");
+    assert!(shown.contains("│   ITEMS  AGE     % SIZE ↓ NAME"), "{shown}");
+    assert!(shown.contains("│       –  now   0.0     0B link → folder/data"), "{shown}");
+    assert!(shown.contains("╭─ ") && shown.contains(" free of "), "{shown}");
     assert!(shown.contains(&format!("dudl v{} ─╮", env!("CARGO_PKG_VERSION"))), "{shown}");
-    assert!(shown.contains(" free · scan 0."), "{shown}");
-    let narrow = screen(&mut a, 80);
-    assert!(narrow.contains("scan 0.") && !narrow.contains("scan 0…"), "{narrow}");
-    assert!(shown.contains("copy | delete | sort | rescan | quit ─╯"), "{shown}");
+    assert!(shown.contains(&format!("╰─ {} · ", tilde(&dir))), "{shown}");
+    assert!(shown.contains(" · 3 items ─") && shown.contains("─ ? | quit | delete | sort ─╯"));
 
-    // the status gives way to the hints
+    // the version gives way first, then the free space, so the scan time stays whole
+    let narrow = screen(&mut a, 20);
+    assert!(narrow.starts_with("╭─ scan 0.") && !narrow.contains("scan 0…"), "{narrow}");
+
+    // a message takes the top; the path keeps its end
     a.msg = text("Deleted node_modules/, freed 1.5G");
-    let room = hints(HINTS).iter().map(Span::width).sum::<usize>() + 9 + 11;
-    let shown = screen(&mut a, room as u16);
-    assert!(shown.contains("╰─ Deleted no… ─ "), "{shown}");
+    let shown = screen(&mut a, 20);
+    assert!(shown.starts_with("╭─ Deleted nod… ─"), "{shown}");
+    let low = hints(HINTS).iter().map(Span::width).sum::<usize>() + 9 + 10;
+    let shown = screen(&mut a, low as u16);
+    let tail: String = dir.to_string_lossy().chars().rev().take(9).collect();
+    let tail: String = tail.chars().rev().collect();
+    assert!(shown.contains(&format!("╰─ …{tail} ─")), "{shown}");
+
+    // the help window: every key, Finder on macOS only
+    press(&mut a, &[KeyCode::Char('?')]);
+    let shown = screen_of(&mut a, 80, 24);
+    assert!(shown.contains("─ Keys ") && shown.contains("?           this help"), "{shown}");
+    assert_eq!(shown.contains("show in Finder"), cfg!(target_os = "macos"));
+    assert_eq!(press(&mut a, &[KeyCode::Char('q')]), Action::None);
+    assert!(!a.help);
+    press(&mut a, &[KeyCode::Char('?')]);
+    screen(&mut a, 80);
+    click(&mut a, MouseEventKind::Down(MouseButton::Left), Position::new(0, 0));
+    assert!(!a.help);
 
     press(&mut a, &[KeyCode::Char('d')]);
     let shown = screen(&mut a, 160);
@@ -1422,7 +1532,7 @@ mod tests {
     assert!(shown.contains("─ link ") && shown.contains("Permissions   l"), "{shown}");
     assert!(shown.contains("Target        folder/file"), "{shown}");
 
-    let (left, inside) = (MouseEventKind::Down(MouseButton::Left), a.hits.info.as_position());
+    let (left, inside) = (MouseEventKind::Down(MouseButton::Left), a.hits.window.as_position());
     click(&mut a, left, inside);
     assert!(a.info.is_some());
     click(&mut a, left, Position::new(0, 0));
