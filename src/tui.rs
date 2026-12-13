@@ -1600,7 +1600,9 @@ mod tests {
       assert!(shown.contains(want), "{want}: {shown}");
     }
 
-    assert!(!shown.contains("item") && !shown.contains("Newest") && !shown.contains(" → "));
+    // the panel alone, without the bottom border's totals
+    let panel = &shown[shown.find("├─ file").unwrap()..shown.find("╰─").unwrap()];
+    assert!(!panel.contains("item") && !panel.contains("Newest") && !panel.contains(" → "));
 
     // Esc closes it first, then goes back, and only goes back when it did not fit; `i` and its
     // Cyrillic key turn it on and off
