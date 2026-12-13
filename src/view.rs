@@ -198,10 +198,11 @@ impl View {
 
     // 16 bytes a hex row as `hexdump -C`, 8 when that doesn't fit
     let per = if inner.width >= 78 { 16 } else { 8 };
-    if per != self.per {
+    if let Body::Hex(_) = self.body {
       self.top = self.top * self.per / per;
-      self.per = per;
     }
+
+    self.per = per;
 
     self.page = usize::from(inner.height).max(1);
     self.clamp();
@@ -565,9 +566,13 @@ mod tests {
     assert!(all.contains("00000010  00 00 61 62 ") && all.contains("|..ab|"), "{all}");
     assert!(all.contains("bin · 20B · binary") && all.contains("bytes 0–20 of 20B"), "{all}");
 
-    // 8 a row when 16 don't fit
+    // 8 a row when 16 don't fit, the top row at the same byte
+    v.top = 1;
     let all = shown(&screen(&mut v, 60, 6));
-    assert!(all.contains("00000008  00 00 68 65 6c 6c 6f 00  |..hello.|"), "{all}");
+    assert!(all.contains("│ 00000010  00 00 61 62"), "{all}");
+    v.top = 1;
+    let all = shown(&screen(&mut v, 60, 6));
+    assert!(all.contains("│ 00000008  00 00 68 65 6c 6c 6f 00  |..hello.|"), "{all}");
 
     // text that is mostly not UTF-8 is binary too, a cut character is not
     assert!(decode(&[0xff; 200]).is_none());
@@ -622,6 +627,10 @@ mod tests {
     let term = screen(&mut v, 60, 12);
     assert_eq!(color_of(&term, "fn"), Color::Magenta);
     v.scroll(-3);
+    assert_eq!(v.top, 60_000 - 13);
+
+    // a resize keeps the line on top
+    screen(&mut v, 100, 12);
     assert_eq!(v.top, 60_000 - 13);
     assert!(v.handle_key(KeyCode::Char('q')) && v.handle_key(KeyCode::Esc));
   }
