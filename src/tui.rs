@@ -27,6 +27,7 @@ use ratatui::widgets::{
 };
 
 use crate::scan::{self, NONE, Node, Scan, Tree};
+use crate::view::View;
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -205,6 +206,8 @@ struct App {
   info: Option<Info>,
   /// The help window is open.
   help: bool,
+  /// The file open in the viewer, over the list.
+  view: Option<View>,
 }
 
 impl App {
@@ -232,6 +235,7 @@ impl App {
       hits,
       info,
       help,
+      view: None,
     }
   }
 
@@ -268,6 +272,18 @@ impl App {
       KeyCode::Char(c) => KeyCode::Char(latin(c)),
       x => x,
     };
+
+    if let Some(view) = &mut self.view {
+      if code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        return Action::Quit;
+      }
+
+      if view.handle_key(code) {
+        self.view = None;
+      }
+
+      return Action::None;
+    }
 
     if self.confirm.is_some() {
       match code {
@@ -326,8 +342,8 @@ impl App {
   }
 
   /// A click on a header sorts by it, on a row selects it, on the selected row opens it; the
-  /// wheel moves the selection; in the dialog a click presses a button, outside the help window it
-  /// closes it.
+  /// wheel moves the selection, or scrolls the viewer; in the dialog a click presses a button,
+  /// outside the help window it closes it.
   fn handle_mouse(&mut self, m: MouseEvent) -> Action {
     let at = Position::new(m.column, m.row);
     let wheel = match m.kind {
@@ -336,6 +352,11 @@ impl App {
       MouseEventKind::Down(MouseButton::Left) => 0,
       _ => return Action::None,
     };
+
+    if let Some(view) = &mut self.view {
+      view.scroll(wheel);
+      return Action::None;
+    }
 
     if self.confirm.is_some() {
       if wheel == 0 && self.hits.yes.contains(at) {
@@ -379,9 +400,15 @@ impl App {
     Action::None
   }
 
+  /// Opens the selected folder in the list, or a file in the viewer.
   fn open(&mut self, tree: &mut Tree) {
     let Some(x) = tree.nodes.get(self.sel) else { return };
     if !x.is_dir {
+      match View::open(&tree.path(&self.root, self.sel)) {
+        Ok(view) => self.view = Some(view),
+        Err(e) => self.msg = warn(format!("Cannot open {}: {e}", label(x))),
+      }
+
       return;
     }
 
@@ -477,6 +504,11 @@ impl App {
     let busy = scan.busy();
     if !busy && let Some(started) = self.started.take() {
       (self.disk, self.took) = (disk_space(&self.root), Some(started.elapsed()));
+    }
+
+    if let Some(view) = &mut self.view {
+      view.draw(f);
+      return;
     }
 
     let area = f.area();
@@ -825,7 +857,13 @@ pub fn run(root: PathBuf) -> Res<()> {
     let mut app = App::new(root, scan);
     loop {
       term.draw(|f| app.draw(f))?;
-      let wait = if app.started.is_some() { 100 } else { 60_000 };
+      // short while the viewer colors what a jump brought on screen
+      let wait = match () {
+        _ if app.view.as_ref().is_some_and(View::busy) => 1,
+        _ if app.started.is_some() => 100,
+        _ => 60_000,
+      };
+
       if !event::poll(Duration::from_millis(wait))? {
         continue;
       }
@@ -1283,8 +1321,18 @@ mod tests {
     assert_eq!(names(&mut a), ["big", "small"]);
     let big = a.sel;
 
+    // a file opens in the viewer over the list, and back is at the same place
     press(&mut a, &[KeyCode::Down, KeyCode::Enter]);
-    assert_eq!(a.cur, 0, "a file does not open");
+    let small = a.sel;
+    assert!(a.view.is_some() && a.cur == 0);
+    assert!(screen(&mut a, 80).contains("small · 1B · Plain Text"));
+    assert_eq!(press(&mut a, &[KeyCode::Char('j'), KeyCode::Char('р')]), Action::None);
+    assert_eq!((a.view.is_none(), a.cur, a.sel), (true, 0, small));
+
+    press(&mut a, &[KeyCode::Enter]);
+    let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert_eq!(a.handle_key(ctrl_c), Action::Quit);
+    press(&mut a, &[KeyCode::Esc]);
 
     press(&mut a, &[KeyCode::Up, KeyCode::Enter]);
     assert_eq!(a.cur, big);
