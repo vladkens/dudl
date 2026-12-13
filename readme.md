@@ -15,7 +15,7 @@ Scans PATH (the current folder by default) without leaving its filesystem and li
 - `↑↓` or `j` `k` move, `g` `G` jump to the first or last entry
 - `→` `l` `Enter` open a folder, `←` `h` `Backspace` go back
 - `d` delete after a confirmation, `c` copy the path, `e` show in Finder on macOS
-- `i` info: path, permissions, owner and group, modification times, a symlink's target
+- `i` an info panel under the list that follows the selection: owner, permissions, dates
 - `s` sort by size, name or item count, `r` rescan the folder, `q` quit, `?` all keys
 - mouse: click a header to sort, a row to select, the selected folder to open
 

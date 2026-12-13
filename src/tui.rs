@@ -52,7 +52,7 @@ const KEYS: &[(&str, &str)] = &[
   ("→ l Enter", "open a folder"),
   ("← h Bksp", "back"),
   ("d", "delete, after a confirmation"),
-  ("i", "info: owner, permissions, dates"),
+  ("i", "info panel: owner, permissions, dates"),
   ("e", "show in Finder"),
   ("c", "copy the path"),
   ("s", "sort by size, name, items"),
@@ -129,15 +129,52 @@ struct Hits {
   rows: Rect,
   yes: Rect,
   no: Rect,
-  /// The open info or help window.
+  /// The open help window.
   window: Rect,
 }
 
-/// The entry the info window shows, with what was read of it when the window opened.
+/// The entry the info panel shows, with what was read of it when it was selected.
 struct Info {
   id: usize,
   /// Permissions, owner, group, modification time and a symlink's target, as label and value.
   lines: Vec<(&'static str, Span<'static>)>,
+}
+
+impl Info {
+  fn read(tree: &Tree, root: &Path, id: usize) -> Self {
+    let path = tree.path(root, id);
+    let mut lines = match fs::symlink_metadata(&path) {
+      Ok(meta) => vec![
+        ("Permissions", text(fmt_mode(meta.mode()))),
+        ("Owner", text(user_name(meta.uid()))),
+        ("Group", text(group_name(meta.gid()))),
+        ("Modified", text(fmt_time(meta.mtime()))),
+      ],
+      Err(e) => vec![("Error", warn(e.to_string()))],
+    };
+
+    if let Ok(target) = fs::read_link(&path) {
+      lines.push(("Target", text(tilde(&target))));
+    }
+
+    Self { id, lines }
+  }
+
+  /// Label and value pairs after the path: the size, what was read, a folder's newest change.
+  fn fields(&self, x: &Node) -> Vec<(&'static str, Span<'static>)> {
+    let size = match x.is_dir {
+      true => format!("{} · {} {}", fmt_size(x.size), fmt_count(x.items), plural(x.items, "item")),
+      false => fmt_size(x.size),
+    };
+
+    let mut out = vec![("Size", text(size))];
+    out.extend(self.lines.iter().cloned());
+    if x.is_dir {
+      out.push(("Newest inside", text(fmt_time(x.mtime))));
+    }
+
+    out
+  }
 }
 
 struct App {
@@ -163,6 +200,7 @@ struct App {
   /// How long the last scan took.
   took: Option<Duration>,
   hits: Hits,
+  /// The info panel under the list, while it is open; it follows the selection.
   info: Option<Info>,
   /// The help window is open.
   help: bool,
@@ -209,9 +247,13 @@ impl App {
     tree.nodes[self.cur].kids.iter().position(|&x| x == self.sel).unwrap_or(0)
   }
 
-  /// The path of the selected entry, or of the current folder when it is empty.
+  /// The selected entry, or the current folder when it is empty.
+  fn picked(&self) -> usize {
+    if self.sel == NONE { self.cur } else { self.sel }
+  }
+
   fn target(&self, tree: &Tree) -> PathBuf {
-    tree.path(&self.root, if self.sel == NONE { self.cur } else { self.sel })
+    tree.path(&self.root, self.picked())
   }
 
   fn select(&mut self, tree: &Tree, pos: usize) {
@@ -234,14 +276,6 @@ impl App {
         KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab => self.yes = !self.yes,
         KeyCode::Char('h' | 'l') => self.yes = !self.yes,
         _ => {}
-      }
-
-      return Action::None;
-    }
-
-    if self.info.is_some() {
-      if let KeyCode::Char('i' | 'q') | KeyCode::Esc | KeyCode::Enter = code {
-        self.info = None;
       }
 
       return Action::None;
@@ -271,9 +305,11 @@ impl App {
       KeyCode::Home | KeyCode::Char('g') => self.select(&tree, 0),
       KeyCode::End | KeyCode::Char('G') => self.select(&tree, usize::MAX),
       KeyCode::Right | KeyCode::Enter | KeyCode::Char('l') => self.open(&mut tree),
+      KeyCode::Esc if self.info.is_some() => self.info = None,
       KeyCode::Left | KeyCode::Backspace | KeyCode::Char('h') | KeyCode::Esc => self.back(&tree),
       KeyCode::Char('d') | KeyCode::Delete => self.ask_delete(&tree),
-      KeyCode::Char('i') => self.open_info(&tree),
+      KeyCode::Char('i') if self.info.is_some() => self.info = None,
+      KeyCode::Char('i') => self.info = Some(Info::read(&tree, &self.root, self.picked())),
       KeyCode::Char('?') => self.help = true,
       KeyCode::Char('e') if cfg!(target_os = "macos") => return Action::Reveal(self.target(&tree)),
       KeyCode::Char('c') => {
@@ -289,8 +325,8 @@ impl App {
   }
 
   /// A click on a header sorts by it, on a row selects it, on the selected row opens it; the
-  /// wheel moves the selection; in the dialog a click presses a button, outside the info or help
-  /// window it closes it.
+  /// wheel moves the selection; in the dialog a click presses a button, outside the help window it
+  /// closes it.
   fn handle_mouse(&mut self, m: MouseEvent) -> Action {
     let at = Position::new(m.column, m.row);
     let wheel = match m.kind {
@@ -312,9 +348,9 @@ impl App {
       return Action::None;
     }
 
-    if self.info.is_some() || self.help {
+    if self.help {
       if wheel == 0 && !self.hits.window.contains(at) {
-        (self.info, self.help) = (None, false);
+        self.help = false;
       }
 
       return Action::None;
@@ -373,27 +409,6 @@ impl App {
     if tree.nodes.get(self.sel).is_some_and(|x| !x.other_fs) {
       (self.confirm, self.yes) = (Some(self.sel), true);
     }
-  }
-
-  /// Opens the info window on the selected entry, or on the current folder when it is empty.
-  fn open_info(&mut self, tree: &Tree) {
-    let id = if self.sel == NONE { self.cur } else { self.sel };
-    let path = tree.path(&self.root, id);
-    let mut lines = match fs::symlink_metadata(&path) {
-      Ok(meta) => vec![
-        ("Permissions", text(fmt_mode(meta.mode()))),
-        ("Owner", text(user_name(meta.uid()))),
-        ("Group", text(group_name(meta.gid()))),
-        ("Modified", text(fmt_time(meta.mtime()))),
-      ],
-      Err(e) => vec![("Error", warn(e.to_string()))],
-    };
-
-    if let Ok(target) = fs::read_link(&path) {
-      lines.push(("Target", text(tilde(&target))));
-    }
-
-    self.info = Some(Info { id, lines });
   }
 
   fn rescan(&mut self, tree: &mut Tree) {
@@ -494,7 +509,8 @@ impl App {
     let low = width.saturating_sub(9 + hints.iter().map(Span::width).sum::<usize>());
     let cur = &tree.nodes[self.cur];
     let path = tilde(&tree.path(&self.root, self.cur));
-    let totals = format!(" · {} · {} items", fmt_size(cur.size), fmt_count(cur.items));
+    let items = plural(cur.items, "item");
+    let totals = format!(" · {} · {} {items}", fmt_size(cur.size), fmt_count(cur.items));
     let here = match path.chars().count() + totals.chars().count() <= low {
       true => vec![text(path), dim(totals)],
       false => vec![text(shorten(&path, low))],
@@ -515,6 +531,20 @@ impl App {
 
     let inner = block.inner(area);
     f.render_widget(block, area);
+
+    // the info panel follows the selection under the list, when the list keeps 5 rows
+    let id = self.picked();
+    if self.info.as_ref().is_some_and(|x| x.id != id) {
+      self.info = Some(Info::read(&tree, &self.root, id));
+    }
+
+    let panel = match &self.info {
+      Some(info) => panel_height(info.fields(&tree.nodes[id]).len(), area.width),
+      None => 0,
+    };
+
+    let panel = if inner.height >= panel + 6 { panel } else { 0 };
+    let inner = Rect { height: inner.height - panel, ..inner };
 
     let h = (inner.height as usize).saturating_sub(1).max(1);
     self.page = h.saturating_sub(1).max(1);
@@ -557,8 +587,11 @@ impl App {
       (self.hits.yes, self.hits.no) = draw_confirm(f, &tree, &self.root, id, self.yes);
     }
 
-    if let Some(info) = &self.info {
-      self.hits.window = draw_info(f, &tree, &self.root, info);
+    if panel > 0
+      && let Some(info) = &self.info
+    {
+      let below = Rect { y: inner.bottom(), height: panel, ..area };
+      draw_panel(f, &tree, &self.root, info, below);
     }
 
     if self.help {
@@ -664,41 +697,43 @@ fn shown<T>(cols: impl IntoIterator<Item = T>, age: bool) -> impl Iterator<Item 
   cols.into_iter().enumerate().filter(move |x| age || x.0 != 1).map(|x| x.1)
 }
 
-/// The info window, styled as the delete dialog: the entry's path and size, then what was read of
-/// it when the window opened, and for a folder its newest change inside. Returns where it is.
-fn draw_info(f: &mut Frame, tree: &Tree, root: &Path, info: &Info) -> Rect {
+/// Rows of the info panel: the divider, the path, then the fields two to a row when the panel is
+/// wide enough.
+fn panel_height(fields: usize, width: u16) -> u16 {
+  let cols = if width >= 64 { 2 } else { 1 };
+  2 + fields.div_ceil(cols) as u16
+}
+
+/// The info panel in `area`, across the frame: a divider joined to its sides with the entry's
+/// name, the path, then labels and values.
+fn draw_panel(f: &mut Frame, tree: &Tree, root: &Path, info: &Info, area: Rect) {
   let x = &tree.nodes[info.id];
-  let path = tilde(&tree.path(root, info.id));
-  let mut lines = vec![("Path", text(path)), ("Size", text(fmt_size(x.size)))];
-  if x.is_dir {
-    lines.push(("Items", text(fmt_count(x.items))));
+  let w = usize::from(area.width);
+  let rule = format!("├{}┤", "─".repeat(w.saturating_sub(2)));
+  f.buffer_mut().set_string(area.x, area.y, rule, BORDER);
+  let name = shorten_end(&label(x), w.saturating_sub(8));
+  let title = Rect { x: area.x + 1, width: area.width.saturating_sub(2), height: 1, ..area };
+  f.render_widget(left(vec![heading(name)]), title);
+
+  // the margins of the list, labels as wide as `Newest inside` and a blank
+  let body = Rect { y: area.y + 1, height: area.height - 1, ..area }.inner(Margin::new(2, 0));
+  let fields = info.fields(x);
+  let cols = if area.width >= 64 { 2 } else { 1 };
+  let col = usize::from(body.width) / cols;
+  let path = shorten(&tilde(&tree.path(root, info.id)), usize::from(body.width).saturating_sub(14));
+  let mut lines = vec![Line::from(vec![faint(format!("{:<14}", "Path")), text(path)])];
+  for row in fields.chunks(cols) {
+    let mut spans = vec![];
+    for (k, v) in row {
+      let (value, w) = (shorten(&v.content, col.saturating_sub(15)), col.saturating_sub(14));
+      let value = format!("{value:<w$}");
+      spans.extend([faint(format!("{k:<14}")), Span::styled(value, v.style)]);
+    }
+
+    lines.push(Line::from(spans));
   }
 
-  lines.extend(info.lines.iter().cloned());
-  if x.is_dir {
-    lines.push(("Newest inside", text(fmt_time(x.mtime))));
-  }
-
-  let w = 60.min(f.area().width.saturating_sub(4));
-  // 6 cells of borders and padding, 14 of labels as wide as `Newest inside` and a blank
-  let room = usize::from(w).saturating_sub(20);
-  let lines: Vec<_> = lines
-    .into_iter()
-    .map(|(k, v)| {
-      let v = Span::styled(shorten(&v.content, room), v.style);
-      Line::from(vec![faint(format!("{k:<14}")), v])
-    })
-    .collect();
-
-  let name = shorten_end(&label(x), usize::from(w).saturating_sub(6));
-  let block = frame()
-    .title(left(vec![heading(name)]))
-    .title_bottom(right(hints(&[("esc", "close")])))
-    .padding(Padding::new(2, 2, 1, 1));
-  let area = centered(f.area(), w, (lines.len() as u16 + 4).min(f.area().height));
-  f.render_widget(Clear, area);
-  f.render_widget(Paragraph::new(lines).block(block), area);
-  area
+  f.render_widget(Paragraph::new(lines), body);
 }
 
 /// The help window (`?`): the keys, then the mouse. Returns where it is.
@@ -1501,7 +1536,7 @@ mod tests {
   }
 
   #[test]
-  fn shows_info_on_a_folder_a_file_and_a_symlink() {
+  fn shows_info_under_the_list_and_follows_the_selection() {
     let dir = tmp("info");
     fs::create_dir(dir.join("folder")).unwrap();
     fs::write(dir.join("folder/file"), vec![1; 10_000]).unwrap();
@@ -1516,50 +1551,46 @@ mod tests {
 
     let mut a = app(&dir);
     press(&mut a, &[KeyCode::Char('s'), KeyCode::Char('i')]);
-    let shown = screen(&mut a, 80);
+    let shown = screen_of(&mut a, 80, 24);
     let folder = [
-      "─ folder/ ",
+      "├─ folder/ ─",
       &format!("{path} "),
-      "Items         1",
+      "· 1 item ",
       "Permissions   drwxr-xr-x",
       &format!("Owner         {owner}"),
       &format!("Group         {group}"),
       "Modified      2024-01-02 03:04",
       "Newest inside 2025-03-03 09:05",
-      "esc close",
     ];
     for want in folder {
       assert!(shown.contains(want), "{want}: {shown}");
     }
 
-    press(&mut a, &[KeyCode::Esc]);
-    assert!(a.info.is_none() && !screen(&mut a, 80).contains("Permissions"));
+    // too short a terminal keeps the list
+    assert!(!screen(&mut a, 80).contains("Permissions"));
 
-    press(&mut a, &[KeyCode::Enter, KeyCode::Char('i')]);
-    let shown = screen(&mut a, 80);
-    let size = format!("Size          {}", fmt_size(meta.blocks() * 512));
-    for want in ["─ file ", &size, "Permissions   -rw-r-----", "2025-03-03 09:05"] {
+    // the keys still move, and the panel follows
+    press(&mut a, &[KeyCode::Down]);
+    let shown = screen_of(&mut a, 80, 24);
+    assert!(shown.contains("├─ link ─") && shown.contains("Permissions   l"), "{shown}");
+    assert!(shown.contains("Target        folder/file"), "{shown}");
+
+    press(&mut a, &[KeyCode::Up, KeyCode::Enter]);
+    let shown = screen_of(&mut a, 80, 24);
+    let size = format!("Size          {} ", fmt_size(meta.blocks() * 512));
+    for want in ["├─ file ─", &size, "Permissions   -rw-r-----", "2025-03-03 09:05"] {
       assert!(shown.contains(want), "{want}: {shown}");
     }
 
-    assert!(!shown.contains("Items") && !shown.contains("Newest") && !shown.contains("Target"));
-    assert_eq!(press(&mut a, &[KeyCode::Char('q')]), Action::None);
-    assert!(a.info.is_none());
+    assert!(!shown.contains("item") && !shown.contains("Newest") && !shown.contains("Target"));
 
-    // the Cyrillic key of `i`
-    press(&mut a, &[KeyCode::Left, KeyCode::Down, KeyCode::Char('ш')]);
-    let shown = screen(&mut a, 80);
-    assert!(shown.contains("─ link ") && shown.contains("Permissions   l"), "{shown}");
-    assert!(shown.contains("Target        folder/file"), "{shown}");
-
-    let (left, inside) = (MouseEventKind::Down(MouseButton::Left), a.hits.window.as_position());
-    click(&mut a, left, inside);
-    assert!(a.info.is_some());
-    click(&mut a, left, Position::new(0, 0));
-    assert!(a.info.is_none());
-
-    press(&mut a, &[KeyCode::Char('i'), KeyCode::Char('i')]);
-    assert!(a.info.is_none());
+    // Esc closes it first, then goes back; `i` and its Cyrillic key turn it on and off
+    press(&mut a, &[KeyCode::Esc]);
+    assert!(a.info.is_none() && a.cur != 0);
+    press(&mut a, &[KeyCode::Esc, KeyCode::Char('ш')]);
+    assert!(a.cur == 0 && a.info.is_some());
+    press(&mut a, &[KeyCode::Char('i')]);
+    assert!(a.info.is_none() && !screen_of(&mut a, 80, 24).contains("Permissions"));
     fs::remove_dir_all(&dir).unwrap();
   }
 

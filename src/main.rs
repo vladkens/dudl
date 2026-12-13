@@ -20,7 +20,7 @@ Keys:
   → l Enter  open folder       e       show in Finder (macOS)
   ← h Bksp   back              c       copy the path
   g G        first, last       s       sort by size, name, items
-  i          info              r       rescan this folder
+  i          info panel        r       rescan this folder
   q          quit              ?       keys and mouse
 
 Mouse: click a header to sort, a row to select, the selected folder to open;
