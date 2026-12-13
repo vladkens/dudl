@@ -324,11 +324,16 @@ impl Text {
     (top..end)
       .map(|i| {
         let mut spans = vec![dim(format!("{:>gutter$} ", i + 1)), Span::styled("│ ", BORDER)];
-        match self.colored.get(i) {
-          Some(line) => spans.extend(cut(line, room)),
-          None => spans.push(text(clean(&self.src[self.lines[i].clone()], &mut 0, room))),
-        }
+        let plain;
+        let line = match self.colored.get(i) {
+          Some(x) => x,
+          None => {
+            plain = Line::from(text(clean(&self.src[self.lines[i].clone()], &mut 0, room + 1)));
+            &plain
+          }
+        };
 
+        spans.extend(cut(line, room));
         Line::from(spans)
       })
       .collect()
@@ -448,9 +453,14 @@ fn clean(piece: &str, col: &mut usize, max: usize) -> String {
   out
 }
 
-/// `line` cut to `room` columns.
+/// `line` cut to `room` columns, the last one a dim `…` when the rest doesn't fit.
 fn cut(line: &Line<'static>, room: usize) -> Vec<Span<'static>> {
-  let mut left = room;
+  let n: usize = line.spans.iter().map(|x| x.content.chars().count()).sum();
+  if n <= room {
+    return line.spans.clone();
+  }
+
+  let mut left = room.saturating_sub(1);
   let mut out = vec![];
   for x in &line.spans {
     let n = x.content.chars().count();
@@ -463,6 +473,7 @@ fn cut(line: &Line<'static>, room: usize) -> Vec<Span<'static>> {
     out.push(x.clone());
   }
 
+  out.push(dim("…"));
   out
 }
 
@@ -567,6 +578,19 @@ mod tests {
     let mut v = View::new("x.rs".into(), src.len() as u64, src.into());
     let all = shown(&screen(&mut v, 40, 6));
     assert!(all.contains("\"·[2J\"") && !all.chars().any(|c| c.is_control()), "{all:?}");
+  }
+
+  #[test]
+  fn marks_a_line_cut_at_the_edge() {
+    // 40 columns less the frame, its margins and the gutter `1 │ `
+    let room = 40 - 4 - 4;
+    for name in ["a.txt", "a.rs"] {
+      let src = format!("{}\n{}\n", "a".repeat(room), "b".repeat(room + 1));
+      let mut v = View::new(name.into(), src.len() as u64, src.into());
+      let all = shown(&screen(&mut v, 40, 6));
+      let (fits, cut) = (format!("{} │", "a".repeat(room)), format!("{}… │", "b".repeat(room - 1)));
+      assert!(all.contains(&fits) && all.contains(&cut), "{name}: {all}");
+    }
   }
 
   #[test]
