@@ -131,19 +131,23 @@ struct Hits {
   no: Rect,
   /// The open help window.
   window: Rect,
+  /// The info panel, empty when it is closed or did not fit.
+  panel: Rect,
 }
 
 /// The entry the info panel shows, with what was read of it when it was selected.
 struct Info {
   id: usize,
-  /// Permissions, owner, group, modification time and a symlink's target, as label and value.
+  /// Permissions, owner, group and modification time, as label and value.
   lines: Vec<(&'static str, Span<'static>)>,
+  /// Where a symlink points.
+  target: Option<String>,
 }
 
 impl Info {
   fn read(tree: &Tree, root: &Path, id: usize) -> Self {
     let path = tree.path(root, id);
-    let mut lines = match fs::symlink_metadata(&path) {
+    let lines = match fs::symlink_metadata(&path) {
       Ok(meta) => vec![
         ("Permissions", text(fmt_mode(meta.mode()))),
         ("Owner", text(user_name(meta.uid()))),
@@ -153,11 +157,8 @@ impl Info {
       Err(e) => vec![("Error", warn(e.to_string()))],
     };
 
-    if let Ok(target) = fs::read_link(&path) {
-      lines.push(("Target", text(tilde(&target))));
-    }
-
-    Self { id, lines }
+    let target = fs::read_link(&path).ok().map(|x| tilde(&x));
+    Self { id, lines, target }
   }
 
   /// Label and value pairs after the path: the size, what was read, a folder's newest change.
@@ -305,7 +306,7 @@ impl App {
       KeyCode::Home | KeyCode::Char('g') => self.select(&tree, 0),
       KeyCode::End | KeyCode::Char('G') => self.select(&tree, usize::MAX),
       KeyCode::Right | KeyCode::Enter | KeyCode::Char('l') => self.open(&mut tree),
-      KeyCode::Esc if self.info.is_some() => self.info = None,
+      KeyCode::Esc if self.info.is_some() && !self.hits.panel.is_empty() => self.info = None,
       KeyCode::Left | KeyCode::Backspace | KeyCode::Char('h') | KeyCode::Esc => self.back(&tree),
       KeyCode::Char('d') | KeyCode::Delete => self.ask_delete(&tree),
       KeyCode::Char('i') if self.info.is_some() => self.info = None,
@@ -411,8 +412,16 @@ impl App {
     }
   }
 
+  /// The info panel reads its entry again on the next frame.
+  fn reread(&mut self) {
+    if let Some(x) = &mut self.info {
+      x.id = NONE;
+    }
+  }
+
   fn rescan(&mut self, tree: &mut Tree) {
     self.top = true;
+    self.reread();
     let path = tree.path(&self.root, self.cur);
     match self.scan.rescan(tree, self.cur, path) {
       Ok(()) => _ = self.started.get_or_insert_with(Instant::now),
@@ -455,6 +464,7 @@ impl App {
     }
 
     self.disk = disk_space(&self.root);
+    self.reread();
   }
 
   // MARK: Drawing
@@ -533,17 +543,13 @@ impl App {
     f.render_widget(block, area);
 
     // the info panel follows the selection under the list, when the list keeps 5 rows
+    let panel = panel_height(area.width);
+    let panel = if self.info.is_some() && inner.height >= panel + 6 { panel } else { 0 };
     let id = self.picked();
-    if self.info.as_ref().is_some_and(|x| x.id != id) {
+    if panel > 0 && self.info.as_ref().is_some_and(|x| x.id != id) {
       self.info = Some(Info::read(&tree, &self.root, id));
     }
 
-    let panel = match &self.info {
-      Some(info) => panel_height(info.fields(&tree.nodes[id]).len(), area.width),
-      None => 0,
-    };
-
-    let panel = if inner.height >= panel + 6 { panel } else { 0 };
     let inner = Rect { height: inner.height - panel, ..inner };
 
     let h = (inner.height as usize).saturating_sub(1).max(1);
@@ -556,8 +562,9 @@ impl App {
     }
 
     // one blank cell between the columns and each border, as in macmon
-    self.hits =
-      Hits { rows: Rect { y: inner.y + 1, height: h as u16, ..inner }, ..Hits::default() };
+    let rows = Rect { y: inner.y + 1, height: h as u16, ..inner };
+    let panel = Rect { y: inner.bottom(), height: panel, ..area };
+    self.hits = Hits { rows, panel, ..Hits::default() };
     self.draw_rows(f, &tree, inner.inner(Margin::new(1, 0)), busy);
     let kids = &tree.nodes[self.cur].kids;
     if let Some(at) =
@@ -583,15 +590,15 @@ impl App {
       f.render_stateful_widget(bar, rows, &mut state);
     }
 
-    if let Some(id) = self.confirm {
-      (self.hits.yes, self.hits.no) = draw_confirm(f, &tree, &self.root, id, self.yes);
-    }
-
-    if panel > 0
+    if !panel.is_empty()
       && let Some(info) = &self.info
     {
-      let below = Rect { y: inner.bottom(), height: panel, ..area };
-      draw_panel(f, &tree, &self.root, info, below);
+      draw_panel(f, &tree, &self.root, info, panel);
+    }
+
+    // windows over the list and the panel
+    if let Some(id) = self.confirm {
+      (self.hits.yes, self.hits.no) = draw_confirm(f, &tree, &self.root, id, self.yes);
     }
 
     if self.help {
@@ -697,11 +704,11 @@ fn shown<T>(cols: impl IntoIterator<Item = T>, age: bool) -> impl Iterator<Item 
   cols.into_iter().enumerate().filter(move |x| age || x.0 != 1).map(|x| x.1)
 }
 
-/// Rows of the info panel: the divider, the path, then the fields two to a row when the panel is
-/// wide enough.
-fn panel_height(fields: usize, width: u16) -> u16 {
+/// Rows of the info panel: the divider, the path, then up to 6 fields, two to a row when the
+/// panel is wide enough; the same for every entry, so the list doesn't jump.
+fn panel_height(width: u16) -> u16 {
   let cols = if width >= 64 { 2 } else { 1 };
-  2 + fields.div_ceil(cols) as u16
+  2 + 6u16.div_ceil(cols)
 }
 
 /// The info panel in `area`, across the frame: a divider joined to its sides with the entry's
@@ -714,13 +721,20 @@ fn draw_panel(f: &mut Frame, tree: &Tree, root: &Path, info: &Info, area: Rect) 
   let name = shorten_end(&label(x), w.saturating_sub(8));
   let title = Rect { x: area.x + 1, width: area.width.saturating_sub(2), height: 1, ..area };
   f.render_widget(left(vec![heading(name)]), title);
+  f.render_widget(right(hints(&[("esc", "close")])), title);
 
   // the margins of the list, labels as wide as `Newest inside` and a blank
   let body = Rect { y: area.y + 1, height: area.height - 1, ..area }.inner(Margin::new(2, 0));
   let fields = info.fields(x);
   let cols = if area.width >= 64 { 2 } else { 1 };
   let col = usize::from(body.width) / cols;
-  let path = shorten(&tilde(&tree.path(root, info.id)), usize::from(body.width).saturating_sub(14));
+  // a symlink's target after its path, as in the list
+  let mut path = tilde(&tree.path(root, info.id));
+  if let Some(target) = &info.target {
+    path = format!("{path} → {target}");
+  }
+
+  let path = shorten(&path, usize::from(body.width).saturating_sub(14));
   let mut lines = vec![Line::from(vec![faint(format!("{:<14}", "Path")), text(path)])];
   for row in fields.chunks(cols) {
     let mut spans = vec![];
@@ -1566,14 +1580,18 @@ mod tests {
       assert!(shown.contains(want), "{want}: {shown}");
     }
 
-    // too short a terminal keeps the list
+    // too short a terminal keeps the list; the delete dialog stays over the panel
     assert!(!screen(&mut a, 80).contains("Permissions"));
+    press(&mut a, &[KeyCode::Char('d')]);
+    let shown = screen_of(&mut a, 80, 14);
+    assert!(shown.contains("[ Yes ]") && shown.contains("├─ folder/"), "{shown}");
+    press(&mut a, &[KeyCode::Char('n')]);
 
     // the keys still move, and the panel follows
     press(&mut a, &[KeyCode::Down]);
     let shown = screen_of(&mut a, 80, 24);
     assert!(shown.contains("├─ link ─") && shown.contains("Permissions   l"), "{shown}");
-    assert!(shown.contains("Target        folder/file"), "{shown}");
+    assert!(shown.contains("/link → folder/file"), "{shown}");
 
     press(&mut a, &[KeyCode::Up, KeyCode::Enter]);
     let shown = screen_of(&mut a, 80, 24);
@@ -1582,15 +1600,32 @@ mod tests {
       assert!(shown.contains(want), "{want}: {shown}");
     }
 
-    assert!(!shown.contains("item") && !shown.contains("Newest") && !shown.contains("Target"));
+    assert!(!shown.contains("item") && !shown.contains("Newest") && !shown.contains(" → "));
 
-    // Esc closes it first, then goes back; `i` and its Cyrillic key turn it on and off
+    // Esc closes it first, then goes back, and only goes back when it did not fit; `i` and its
+    // Cyrillic key turn it on and off
     press(&mut a, &[KeyCode::Esc]);
     assert!(a.info.is_none() && a.cur != 0);
     press(&mut a, &[KeyCode::Esc, KeyCode::Char('ш')]);
     assert!(a.cur == 0 && a.info.is_some());
+    screen(&mut a, 80);
+    press(&mut a, &[KeyCode::Enter, KeyCode::Esc]);
+    assert!(a.cur == 0 && a.info.is_some());
     press(&mut a, &[KeyCode::Char('i')]);
     assert!(a.info.is_none() && !screen_of(&mut a, 80, 24).contains("Permissions"));
+
+    // in an empty folder it shows the folder, read again on a rescan
+    fs::create_dir(dir.join("empty")).unwrap();
+    press(&mut a, &[KeyCode::Char('r')]);
+    while a.scan.busy() {
+      thread::sleep(Duration::from_millis(5));
+    }
+
+    press(&mut a, &[KeyCode::Char('g'), KeyCode::Enter, KeyCode::Char('i')]);
+    assert!(screen_of(&mut a, 80, 24).contains("├─ empty/ ─"));
+    fs::set_permissions(dir.join("empty"), fs::Permissions::from_mode(0o700)).unwrap();
+    press(&mut a, &[KeyCode::Char('r')]);
+    assert!(screen_of(&mut a, 80, 24).contains("Permissions   drwx------"));
     fs::remove_dir_all(&dir).unwrap();
   }
 
