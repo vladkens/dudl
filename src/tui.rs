@@ -99,13 +99,14 @@ impl Sort {
     let mut kids = std::mem::take(&mut tree.nodes[id].kids);
     let n = &tree.nodes;
     match self {
-      Sort::Size => {
-        kids.sort_by(|&a, &b| n[b].size.cmp(&n[a].size).then_with(|| n[a].name.cmp(&n[b].name)))
-      }
+      Sort::Size => kids.sort_by(|&a, &b| {
+        n[b].size.cmp(&n[a].size).then_with(|| caseless(&n[a]).cmp(caseless(&n[b])))
+      }),
       Sort::Name => kids.sort_by_cached_key(|&k| n[k].name.to_string_lossy().to_lowercase()),
-      Sort::Items => {
-        kids.sort_by(|&a, &b| n[b].items.cmp(&n[a].items).then(n[b].size.cmp(&n[a].size)))
-      }
+      Sort::Items => kids.sort_by(|&a, &b| {
+        let by = n[b].items.cmp(&n[a].items).then(n[b].size.cmp(&n[a].size));
+        by.then_with(|| caseless(&n[a]).cmp(caseless(&n[b])))
+      }),
     }
 
     tree.nodes[id].kids = kids;
@@ -987,6 +988,11 @@ fn fit(spans: Vec<Span<'static>>, room: usize) -> Vec<Span<'static>> {
   out
 }
 
+/// A name's bytes without case, for ties: ASCII only, so a sort allocates nothing.
+fn caseless(x: &Node) -> impl Iterator<Item = u8> + '_ {
+  x.name.as_encoded_bytes().iter().map(u8::to_ascii_lowercase)
+}
+
 /// The end of `text` in at most `room` chars: the end of a path matters more than its start.
 fn shorten(text: &str, room: usize) -> String {
   let n = text.chars().count();
@@ -1241,6 +1247,20 @@ mod tests {
     press(&mut a, &[KeyCode::Char('s'), KeyCode::Down]);
     assert_eq!(a.sort, Sort::Name);
     assert_eq!(names(&mut a), ["big", "small"]);
+    fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn sorts_equal_sizes_by_name_without_case() {
+    let dir = tmp("ties");
+    for name in ["b", "C", "a"] {
+      fs::write(dir.join(name), b"x").unwrap();
+    }
+
+    let mut a = app(&dir);
+    assert_eq!(names(&mut a), ["a", "b", "C"]);
+    press(&mut a, &[KeyCode::Char('s'), KeyCode::Char('s')]);
+    assert_eq!((a.sort, names(&mut a)), (Sort::Items, vec!["a".into(), "b".into(), "C".into()]));
     fs::remove_dir_all(&dir).unwrap();
   }
 
