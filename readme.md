@@ -9,7 +9,7 @@ dudl scans a folder on macOS or Linux, lists what is inside by size while the sc
 Install the latest release on macOS (Apple Silicon) or Linux (x86_64, arm64) with one command:
 
 ```sh
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/vladkens/dudl/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/vladkens/dudl/main/scripts/install.sh | sh
 ```
 
 It checks the download's SHA-256 and puts `dudl` into `/usr/local/bin` if you may write there, else into `~/.local/bin`, without sudo. For another release or folder, set `DUDL_VERSION=v0.1.0` or `DUDL_INSTALL_DIR=DIR` before `sh`; `DUDL_VERSION=dev` takes the build of main.

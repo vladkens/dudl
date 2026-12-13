@@ -1,5 +1,5 @@
 #!/bin/sh
-# Usage: curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/vladkens/dudl/main/scripts/install.sh | sh
+# Usage: curl -fsSL https://raw.githubusercontent.com/vladkens/dudl/main/scripts/install.sh | sh
 #
 # Installs dudl from a GitHub release on macOS (Apple Silicon) and Linux (x86_64, aarch64). The
 # archive is checked against the SHA-256 that GitHub keeps for every release file, and `dudl` goes
