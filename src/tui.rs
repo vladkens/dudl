@@ -440,6 +440,9 @@ impl App {
     let room = width.saturating_sub(8 + info.chars().count() + version.chars().count());
     let path = shorten(&path, room);
 
+    // the status gives way to the hints, with a dash between them: `╰─ status ─ hints ─╯`
+    let hints = hints(HINTS);
+    let room = width.saturating_sub(9 + hints.iter().map(Span::width).sum::<usize>());
     let status = match self.started {
       _ if !self.msg.content.is_empty() => self.msg.clone(),
       Some(t) => {
@@ -449,13 +452,12 @@ impl App {
       None => {
         let free = self.disk.map(|(free, _)| format!("{} free", fmt_size(free)));
         let took = self.took.map(|x| format!("scan {:.1} s", x.as_secs_f64()));
-        faint(free.into_iter().chain(took).collect::<Vec<_>>().join(" · "))
+        let both = free.iter().chain(&took).cloned().collect::<Vec<_>>().join(" · ");
+        // the scan time stays whole when both don't fit
+        faint(if both.chars().count() <= room { both } else { took.or(free).unwrap_or_default() })
       }
     };
 
-    // the status gives way to the hints, with a dash between them: `╰─ status ─ hints ─╯`
-    let hints = hints(HINTS);
-    let room = width.saturating_sub(9 + hints.iter().map(Span::width).sum::<usize>());
     let mut block = frame().title(left(vec![text(path), dim(info)])).title_bottom(right(hints));
     if room >= 8 && !status.content.is_empty() {
       let status = Span::styled(shorten_end(&status.content, room), status.style);
@@ -1295,6 +1297,8 @@ mod tests {
     assert!(shown.contains("  ITEMS  AGE     % SIZE ↓ NAME"), "{shown}");
     assert!(shown.contains(&format!("dudl v{} ─╮", env!("CARGO_PKG_VERSION"))), "{shown}");
     assert!(shown.contains(" free · scan 0."), "{shown}");
+    let narrow = screen(&mut a, 80);
+    assert!(narrow.contains("scan 0.") && !narrow.contains("scan 0…"), "{narrow}");
     assert!(shown.contains("copy | delete | sort | rescan | quit ─╯"), "{shown}");
 
     // the status gives way to the hints
