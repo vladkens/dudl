@@ -427,24 +427,29 @@ fn decode(data: &[u8]) -> Option<String> {
 /// reaches the terminal as a sequence.
 fn clean(piece: &str, col: &mut usize, max: usize) -> String {
   let mut out = String::with_capacity(piece.len());
-  for c in piece.chars() {
-    if *col >= max {
-      break;
+  // a control character is a grapheme of its own: the text between them splits as on screen
+  for run in piece.split_inclusive(char::is_control) {
+    let ctl = run.chars().next_back().filter(|c| c.is_control());
+    let text = &run[..run.len() - ctl.map_or(0, char::len_utf8)];
+    for g in Span::raw(text).styled_graphemes(Style::new()) {
+      if *col >= max {
+        return out;
+      }
+
+      out.push_str(g.symbol);
+      *col += width(g.symbol);
     }
 
-    match c {
-      '\n' | '\r' => {}
-      '\t' => {
+    match ctl {
+      _ if *col >= max => return out,
+      None | Some('\n' | '\r') => {}
+      Some('\t') => {
         let n = TAB - *col % TAB;
         out.extend(std::iter::repeat_n(' ', n));
         *col += n;
       }
-      c if c.is_control() => {
+      Some(_) => {
         out.push('·');
-        *col += 1;
-      }
-      c => {
-        out.push(c);
         *col += 1;
       }
     }
@@ -453,27 +458,35 @@ fn clean(piece: &str, col: &mut usize, max: usize) -> String {
   out
 }
 
+/// Columns a grapheme takes on screen, as ratatui measures them when it draws.
+fn width(x: &str) -> usize {
+  Span::raw(x).width()
+}
+
 /// `line` cut to `room` columns, the last one a dim `…` when the rest doesn't fit.
 fn cut(line: &Line<'static>, room: usize) -> Vec<Span<'static>> {
-  let n: usize = line.spans.iter().map(|x| x.content.chars().count()).sum();
-  if n <= room {
+  let graphemes = || line.spans.iter().flat_map(|x| x.styled_graphemes(x.style));
+  if graphemes().map(|g| width(g.symbol)).sum::<usize>() <= room {
     return line.spans.clone();
   }
 
   let mut left = room.saturating_sub(1);
-  let mut out = vec![];
-  for x in &line.spans {
-    let n = x.content.chars().count();
-    if n >= left {
-      out.push(Span::styled(x.content.chars().take(left).collect::<String>(), x.style));
+  let mut out: Vec<Span> = vec![];
+  for g in graphemes() {
+    let n = width(g.symbol);
+    if n > left {
       break;
     }
 
     left -= n;
-    out.push(x.clone());
+    match out.last_mut() {
+      Some(x) if x.style == g.style => x.content.to_mut().push_str(g.symbol),
+      _ => out.push(Span::styled(g.symbol.to_string(), g.style)),
+    }
   }
 
-  out.push(dim("…"));
+  // in the last column, past a wide character that didn't fit
+  out.push(dim(format!("{:left$}…", "")));
   out
 }
 
@@ -590,6 +603,18 @@ mod tests {
       let all = shown(&screen(&mut v, 40, 6));
       let (fits, cut) = (format!("{} │", "a".repeat(room)), format!("{}… │", "b".repeat(room - 1)));
       assert!(all.contains(&fits) && all.contains(&cut), "{name}: {all}");
+    }
+
+    // by columns: a CJK character or an emoji takes two, a tab stop counts them
+    for (name, wide) in
+      [("a.txt", "界"), ("a.md", "界"), ("a.txt", "♥\u{fe0f}"), ("a.md", "♥\u{fe0f}")]
+    {
+      let src = format!("{wide}\tx\n{}\n", wide.repeat(room / 2 + 1));
+      let mut v = View::new(name.into(), src.len() as u64, src.into());
+      let all = shown(&screen(&mut v, 40, 6));
+      let (tab, cut) =
+        (format!("1 │ {wide}   x "), format!("{} … │", format!("{wide} ").repeat(15)));
+      assert!(all.contains(&tab) && all.contains(&cut), "{name} {wide}: {all}");
     }
   }
 
