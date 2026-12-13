@@ -28,9 +28,11 @@ use crate::tui::{BORDER, TEXT, dim, faint, fmt_size, frame, hints, left, right, 
 const CAP: usize = 1 << 20;
 /// Bytes looked at for a NUL, as git and grep tell a binary file.
 const SNIFF: usize = 8192;
-/// A file with a longer line shows without colors: the parser slows down on long lines, as in
-/// minified code.
+/// Colors stop at a longer line, as in minified code: the parser takes it in one go, the UI waits.
 const LONG: usize = 4096;
+/// Bytes from the start of a text shown in color: a jump to the end of a bigger one shows plain at
+/// once, not after seconds of parsing every line before it.
+const DEEP: usize = 256 << 10;
 const TAB: usize = 4;
 /// Time a frame spends coloring lines, so a jump to the end of a big file keeps the keys live.
 const BUDGET: Duration = Duration::from_millis(40);
@@ -117,8 +119,10 @@ struct Text {
   syntax: &'static str,
   /// Colored lines from the first on, as far as the screen needed them.
   colored: Vec<Line<'static>>,
-  /// The parser after the last colored line; `None` when the file shows without colors.
-  state: Option<(ParseState, HighlightState)>,
+  /// Lines that show in color: those before the first one past `DEEP` or longer than `LONG`.
+  reach: usize,
+  /// The parser after the last colored line.
+  state: (ParseState, HighlightState),
 }
 
 impl View {
@@ -161,9 +165,7 @@ impl View {
   /// Lines on screen still to color: the next frames do it.
   pub fn busy(&self) -> bool {
     match &self.body {
-      Body::Text(x) => {
-        x.state.is_some() && x.colored.len() < x.lines.len().min(self.top + self.page)
-      }
+      Body::Text(x) => self.top < x.reach && x.colored.len() < x.reach.min(self.top + self.page),
       Body::Hex(_) => false,
     }
   }
@@ -300,21 +302,22 @@ impl Text {
     }
 
     let plain = syntax.name == set.find_syntax_plain_text().name;
-    let state = match plain || lines.iter().any(|x| x.len() > LONG) {
-      true => None,
-      false => {
-        let high = HighlightState::new(&Highlighter::new(theme()), ScopeStack::new());
-        Some((ParseState::new(syntax), high))
-      }
+    let reach = match plain {
+      true => 0,
+      false => lines.iter().position(|x| x.end > DEEP || x.len() > LONG).unwrap_or(lines.len()),
     };
 
-    Self { src, lines, syntax: &syntax.name, colored: vec![], state }
+    let high = HighlightState::new(&Highlighter::new(theme()), ScopeStack::new());
+    let state = (ParseState::new(syntax), high);
+    Self { src, lines, syntax: &syntax.name, colored: vec![], reach, state }
   }
 
   /// Lines `top..end` with a gutter of line numbers, cut to `width`; lines not colored yet within
   /// the budget show plain until a later frame.
   fn screen(&mut self, top: usize, end: usize, width: usize) -> Vec<Line<'static>> {
-    self.color(end, BUDGET);
+    if top < self.reach {
+      self.color(end, BUDGET);
+    }
 
     let gutter = self.lines.len().to_string().len();
     let room = width.saturating_sub(gutter + 3);
@@ -333,13 +336,12 @@ impl Text {
 
   /// Colors the lines up to `end`, for at most `budget`.
   fn color(&mut self, end: usize, budget: Duration) {
-    let Self { src, lines, colored, state, .. } = self;
-    let Some((parse, high)) = state else { return };
+    let Self { src, lines, colored, reach, state: (parse, high), .. } = self;
     let (set, highlighter, start) = (syntaxes(), Highlighter::new(theme()), Instant::now());
-    while colored.len() < end.min(lines.len()) && start.elapsed() < budget {
+    while colored.len() < end.min(*reach) && start.elapsed() < budget {
       let line = &src[lines[colored.len()].clone()];
       let Ok(ops) = parse.parse_line(line, set) else {
-        *state = None;
+        *reach = colored.len();
         return;
       };
 
@@ -516,6 +518,13 @@ mod tests {
     buf.content[i].fg
   }
 
+  /// The color of the code on the row of line `n`.
+  fn color_at(term: &Terminal<TestBackend>, n: usize) -> Color {
+    let (all, row) = (shown(term), format!(" {n} │ "));
+    let at = all.find(&row).unwrap_or_else(|| panic!("line {n} not in {all}"));
+    term.backend().buffer().content[all[..at].chars().count() + row.chars().count()].fg
+  }
+
   #[test]
   fn colors_code_with_the_terminal_palette() {
     let src = "// greet\nfn main() {\n  let x = \"hi\";\n  println!(\"{x}\", 42);\n}\n";
@@ -615,7 +624,7 @@ mod tests {
 
   #[test]
   fn scrolls_and_colors_a_jump_lazily() {
-    let src = "fn f() -> u32 {\n  1 + 2\n}\n".repeat(20_000);
+    let src = "fn f() -> u32 {\n  1 + 2\n}\n".repeat(8_000);
     let mut v = View::new("big.rs".into(), src.len() as u64, src.into());
     screen(&mut v, 60, 12);
     let Body::Text(t) = &v.body else { panic!() };
@@ -628,11 +637,11 @@ mod tests {
 
     assert_eq!(v.top, 20);
     v.handle_key(KeyCode::Char('G'));
-    assert_eq!(v.top, 60_000 - 10);
+    assert_eq!(v.top, 24_000 - 10);
 
     // the end shows at once, plain, then in color
     let all = shown(&screen(&mut v, 60, 12));
-    assert!(all.contains("lines 59991–60000 of 60000") && all.contains("60000 │ }"), "{all}");
+    assert!(all.contains("lines 23991–24000 of 24000") && all.contains("24000 │ }"), "{all}");
     while v.busy() {
       screen(&mut v, 60, 12);
     }
@@ -640,11 +649,36 @@ mod tests {
     let term = screen(&mut v, 60, 12);
     assert_eq!(color_of(&term, "fn"), Color::Magenta);
     v.scroll(-3);
-    assert_eq!(v.top, 60_000 - 13);
+    assert_eq!(v.top, 24_000 - 13);
 
     // a resize keeps the line on top
     screen(&mut v, 100, 12);
-    assert_eq!(v.top, 60_000 - 13);
+    assert_eq!(v.top, 24_000 - 13);
     assert!(v.handle_key(KeyCode::Char('q')) && v.handle_key(KeyCode::Esc));
+  }
+
+  #[test]
+  fn stops_colors_where_they_get_slow() {
+    let unit = "let a = 1;\n";
+    let deep = DEEP / unit.len();
+    let long = format!("{unit}let b = {}1;\n{unit}", "1 + ".repeat(LONG));
+    for (src, last) in [(unit.repeat(deep + 1000), deep), (long, 1)] {
+      let mut v = View::new("a.rs".into(), src.len() as u64, src.into());
+
+      // the end shows plain at once
+      v.handle_key(KeyCode::Char('G'));
+      let term = screen(&mut v, 60, 12);
+      assert!(!v.busy() && color_at(&term, v.rows()) == TEXT);
+
+      // the lines before the slow one in color
+      v.top = last - 1;
+      screen(&mut v, 60, 12);
+      while v.busy() {
+        screen(&mut v, 60, 12);
+      }
+
+      let term = screen(&mut v, 60, 12);
+      assert_eq!((color_at(&term, last), color_at(&term, last + 1)), (Color::Magenta, TEXT));
+    }
   }
 }
