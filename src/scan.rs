@@ -25,6 +25,9 @@ pub struct Node {
   pub items: u64,
   pub parent: usize,
   pub kids: Vec<usize>,
+  /// Modification time in seconds since the epoch; of a folder, the newest of its own and of
+  /// everything found inside so far.
+  pub mtime: i64,
   pub is_dir: bool,
   /// A symlink, not followed.
   pub is_link: bool,
@@ -60,6 +63,15 @@ impl Tree {
     }
   }
 
+  /// Raises the newest change of `id` and every folder above it to `mtime`.
+  fn touch(&mut self, mut id: usize, mtime: i64) {
+    // a folder is never older than anything inside it, so the walk stops at the first as new
+    while id != NONE && self.nodes[id].mtime < mtime {
+      self.nodes[id].mtime = mtime;
+      id = self.nodes[id].parent;
+    }
+  }
+
   /// Takes `id` out of its folder; what the scan still finds below it no longer counts above it.
   pub fn detach(&mut self, id: usize) {
     let (parent, size, items) = (self.nodes[id].parent, self.nodes[id].size, self.nodes[id].items);
@@ -84,6 +96,17 @@ impl Tree {
     let x = &mut self.nodes[id];
     (x.err, x.epoch) = (false, x.epoch.wrapping_add(1));
     self.relink();
+  }
+
+  /// Finds the newest change of folder `id` at `dir` and of every folder above it again, from
+  /// their own times and their entries': after a rescan or a delete it may have gone back.
+  pub fn retime(&mut self, mut id: usize, mut dir: &Path) {
+    while id != NONE {
+      let own = fs::symlink_metadata(dir).map_or(i64::MIN, |m| m.mtime());
+      let kids = self.nodes[id].kids.iter().map(|&k| self.nodes[k].mtime);
+      self.nodes[id].mtime = kids.fold(own, i64::max);
+      (id, dir) = (self.nodes[id].parent, dir.parent().unwrap_or(dir));
+    }
   }
 
   /// The bytes new node `id` of hard-linked file `key` shows: all for its first link in the tree,
@@ -155,14 +178,15 @@ pub struct Scan {
 impl Scan {
   /// Starts scanning `root` in the background.
   pub fn new(root: &Path) -> io::Result<Arc<Self>> {
-    let own = fs::symlink_metadata(root)?.blocks() * 512;
+    let meta = fs::symlink_metadata(root)?;
     let name = root.as_os_str().to_os_string();
     let node = Node {
       name,
-      size: own,
+      size: meta.blocks() * 512,
       items: 0,
       parent: NONE,
       kids: vec![],
+      mtime: meta.mtime(),
       is_dir: true,
       is_link: false,
       err: false,
@@ -178,6 +202,7 @@ impl Scan {
   /// Empties folder `id` and scans it again at `path` in the background.
   pub fn rescan(self: &Arc<Self>, tree: &mut Tree, id: usize, path: PathBuf) -> io::Result<()> {
     tree.clear(id);
+    tree.retime(id, &path);
     let job = Arc::new(Job::new(&path)?);
     self.spawn(job, id, tree.nodes[id].epoch, path);
     Ok(())
@@ -211,7 +236,7 @@ impl Scan {
       _ if stale => {}
       Err(_) => tree.nodes[id].err = true,
       Ok(entries) => {
-        let (mut size, items) = (0, entries.len() as i64);
+        let (mut size, mut newest, items) = (0, i64::MIN, entries.len() as i64);
         for (mut x, key) in entries {
           let kid = tree.nodes.len();
           x.parent = id;
@@ -224,11 +249,13 @@ impl Scan {
           }
 
           size += x.size;
+          newest = newest.max(x.mtime);
           tree.nodes[id].kids.push(kid);
           tree.nodes.push(x);
         }
 
         tree.add(id, size as i64, items);
+        tree.touch(id, newest);
       }
     }
 
@@ -273,11 +300,21 @@ impl Job {
       let other_fs = x.is_dir
         && (x.mount || !self.devs.contains(&x.dev) || self.skip.contains(&path.join(&x.name)));
 
-      let size = if other_fs { 0 } else { x.size };
       let key = (!x.is_dir && x.links > 1).then_some((x.dev, x.ino));
-      let (name, is_dir, is_link) = (x.name, x.is_dir, x.is_link);
-      let (items, kids, err, epoch) = (0, vec![], false, 0);
-      (Node { name, size, items, parent: NONE, kids, is_dir, is_link, err, other_fs, epoch }, key)
+      let node = Node {
+        name: x.name,
+        size: if other_fs { 0 } else { x.size },
+        items: 0,
+        parent: NONE,
+        kids: vec![],
+        mtime: x.mtime,
+        is_dir: x.is_dir,
+        is_link: x.is_link,
+        err: false,
+        other_fs,
+        epoch: 0,
+      };
+      (node, key)
     });
 
     Ok(nodes.collect())
@@ -312,6 +349,7 @@ struct Entry {
   links: u64,
   /// Allocated bytes.
   size: u64,
+  mtime: i64,
   /// A folder another filesystem is mounted on.
   mount: bool,
 }
@@ -330,6 +368,7 @@ fn read_dir(path: &Path) -> io::Result<Vec<Entry>> {
       ino: meta.ino(),
       links: meta.nlink(),
       size: meta.blocks() * 512,
+      mtime: meta.mtime(),
       mount: false,
     });
   }
@@ -373,6 +412,7 @@ fn read_dir(path: &Path) -> io::Result<Vec<Entry>> {
       | libc::ATTR_CMN_NAME
       | libc::ATTR_CMN_DEVID
       | libc::ATTR_CMN_OBJTYPE
+      | libc::ATTR_CMN_MODTIME
       | libc::ATTR_CMN_FILEID,
     volattr: 0,
     dirattr: libc::ATTR_DIR_MOUNTSTATUS | libc::ATTR_DIR_ALLOCSIZE,
@@ -422,6 +462,7 @@ fn read_dir(path: &Path) -> io::Result<Vec<Entry>> {
           ino: 0,
           links: 1,
           size: 0,
+          mtime: 0,
           mount: false,
         };
         if cmn & libc::ATTR_CMN_NAME != 0 {
@@ -439,6 +480,11 @@ fn read_dir(path: &Path) -> io::Result<Vec<Entry>> {
         if cmn & libc::ATTR_CMN_OBJTYPE != 0 {
           let kind = u32::from_ne_bytes(take(buf, next(4)));
           (e.is_dir, e.is_link) = (kind == VDIR, kind == VLNK);
+        }
+
+        // a timespec: seconds, then nanoseconds
+        if cmn & libc::ATTR_CMN_MODTIME != 0 {
+          e.mtime = i64::from_ne_bytes(take(buf, next(16)));
         }
 
         if cmn & libc::ATTR_CMN_FILEID != 0 {
@@ -509,6 +555,12 @@ pub(crate) mod tests {
     fs::symlink_metadata(path).unwrap().blocks() * 512
   }
 
+  /// Sets the modification time of the file or folder at `path`, in seconds since the epoch.
+  pub(crate) fn set_mtime(path: &Path, secs: u64) {
+    let f = fs::File::open(path).unwrap();
+    f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(secs)).unwrap();
+  }
+
   fn find<'a>(tree: &'a Tree, id: usize, name: &str) -> &'a Node {
     tree.nodes[id].kids.iter().map(|&k| &tree.nodes[k]).find(|x| x.name == name).unwrap()
   }
@@ -551,6 +603,59 @@ pub(crate) mod tests {
     assert_eq!(files, blocks(&dir.join("big")) + blocks(&dir.join("sym")));
     assert!(find(&tree, 0, "sym").is_link && !find(&tree, 0, "big").is_link);
     assert_eq!(tree.nodes[0].items, 3);
+    fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn keeps_the_newest_change_inside_a_folder() {
+    let dir = tmp("mtime");
+    fs::create_dir_all(dir.join("a/b/c")).unwrap();
+    fs::create_dir(dir.join("old")).unwrap();
+    for x in ["a/b/c/new", "a/b/old", "old/file"] {
+      fs::write(dir.join(x), b"x").unwrap();
+    }
+
+    for x in ["a/b/old", "a/b/c", "a/b", "a", "old/file", "old"] {
+      set_mtime(&dir.join(x), 1_000_000_000);
+    }
+
+    set_mtime(&dir.join("a/b/c/new"), 1_500_000_000);
+
+    let sc = scan(&dir);
+    let tree = sc.tree();
+    let node = |tree: &Tree, path: &str| {
+      let kid =
+        |id: usize, name| tree.nodes[id].kids.iter().copied().find(|&k| tree.nodes[k].name == name);
+      path.split('/').fold(0, |id, name| kid(id, name).unwrap())
+    };
+    for (path, want) in [
+      ("a", 1_500_000_000),
+      ("a/b", 1_500_000_000),
+      ("a/b/c", 1_500_000_000),
+      ("a/b/c/new", 1_500_000_000),
+      ("a/b/old", 1_000_000_000),
+      ("old", 1_000_000_000),
+      ("old/file", 1_000_000_000),
+    ] {
+      assert_eq!(tree.nodes[node(&tree, path)].mtime, want, "{path}");
+    }
+
+    assert!(tree.nodes[0].mtime >= 1_500_000_000);
+    drop(tree);
+
+    // the newest file goes back in time: a rescan of its folder lowers every folder above
+    set_mtime(&dir.join("a/b/c/new"), 1_000_000_000);
+    let mut tree = sc.tree();
+    let c = node(&tree, "a/b/c");
+    sc.rescan(&mut tree, c, dir.join("a/b/c")).unwrap();
+    drop(tree);
+    wait(&sc);
+
+    let tree = sc.tree();
+    for path in ["a", "a/b", "a/b/c", "a/b/c/new"] {
+      assert_eq!(tree.nodes[node(&tree, path)].mtime, 1_000_000_000, "{path}");
+    }
+
     fs::remove_dir_all(&dir).unwrap();
   }
 

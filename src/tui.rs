@@ -2,13 +2,14 @@
 //! Terminal UI: browse the tree by size while it is scanned, delete what takes space.
 
 use std::borrow::Cow;
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{fs, thread};
 
 use ratatui::Frame;
@@ -38,15 +39,42 @@ const TEXT: Color = Color::Reset;
 const KEY: Color = Color::Cyan;
 /// The selected row or button: one gray bar in the text color, faint and colored text included.
 const SELECTED: Style = Style::new().fg(TEXT).bg(Color::DarkGray).remove_modifier(Modifier::DIM);
-// Finder is macOS only
-const HINTS: &[(&str, &str)] = if cfg!(target_os = "macos") {
-  &[("e", "finder"), ("c", "copy"), ("d", "delete"), ("s", "sort"), ("r", "rescan"), ("q", "quit")]
-} else {
-  &[("c", "copy"), ("d", "delete"), ("s", "sort"), ("r", "rescan"), ("q", "quit")]
-};
-/// Columns after the margin: SIZE, %, ITEMS, NAME, one blank cell between them.
-const WIDTHS: [Constraint; 4] =
-  [Constraint::Length(6), Constraint::Length(5), Constraint::Length(7), Constraint::Fill(1)];
+const FOLDER: Color = Color::Blue;
+/// A value a row has none of: the items of a file, the size on another filesystem.
+const DASH: &str = "–";
+/// As in macmon: help first, then the keys used most; the rest is in the help window.
+const HINTS: &[(&str, &str)] = &[("?", ""), ("q", "quit"), ("d", "delete"), ("s", "sort")];
+/// The help window: keys and what they do; `e` is left out off macOS.
+const KEYS: &[(&str, &str)] = &[
+  ("↑↓ j k", "move"),
+  ("PgUp PgDn", "move a page"),
+  ("g G", "first, last"),
+  ("→ l Enter", "open a folder"),
+  ("← h Bksp", "back"),
+  ("d", "delete, after a confirmation"),
+  ("i", "info panel: owner, permissions, dates"),
+  ("e", "show in Finder"),
+  ("c", "copy the path"),
+  ("s", "sort by size, name, items"),
+  ("r", "rescan this folder"),
+  ("q", "quit"),
+  ("?", "this help"),
+];
+const MOUSE: &[(&str, &str)] = &[
+  ("click", "a header sorts, a row selects"),
+  ("click again", "opens the selected folder"),
+  ("wheel", "moves the selection"),
+];
+/// Columns after the margin: ITEMS, AGE, %, SIZE, then NAME in the rest, one blank cell between
+/// them; what decides is next to the name.
+const WIDTHS: [u16; 4] = [7, 4, 5, 6];
+/// Cells NAME keeps on a narrow terminal: AGE gives way first.
+const NAME: u16 = 30;
+const HOUR: i64 = 3600;
+const DAY: i64 = 24 * HOUR;
+/// The average Gregorian year, in seconds.
+const YEAR: i64 = 31_556_952;
+const MONTH: i64 = YEAR / 12;
 /// Rows the selection moves for one step of the wheel.
 const WHEEL: usize = 3;
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
@@ -71,13 +99,14 @@ impl Sort {
     let mut kids = std::mem::take(&mut tree.nodes[id].kids);
     let n = &tree.nodes;
     match self {
-      Sort::Size => {
-        kids.sort_by(|&a, &b| n[b].size.cmp(&n[a].size).then_with(|| n[a].name.cmp(&n[b].name)))
-      }
+      Sort::Size => kids.sort_by(|&a, &b| {
+        n[b].size.cmp(&n[a].size).then_with(|| caseless(&n[a]).cmp(caseless(&n[b])))
+      }),
       Sort::Name => kids.sort_by_cached_key(|&k| n[k].name.to_string_lossy().to_lowercase()),
-      Sort::Items => {
-        kids.sort_by(|&a, &b| n[b].items.cmp(&n[a].items).then(n[b].size.cmp(&n[a].size)))
-      }
+      Sort::Items => kids.sort_by(|&a, &b| {
+        let by = n[b].items.cmp(&n[a].items).then(n[b].size.cmp(&n[a].size));
+        by.then_with(|| caseless(&n[a]).cmp(caseless(&n[b])))
+      }),
     }
 
     tree.nodes[id].kids = kids;
@@ -100,6 +129,53 @@ struct Hits {
   rows: Rect,
   yes: Rect,
   no: Rect,
+  /// The open help window.
+  window: Rect,
+  /// The info panel, empty when it is closed or did not fit.
+  panel: Rect,
+}
+
+/// The entry the info panel shows, with what was read of it when it was selected.
+struct Info {
+  id: usize,
+  /// Permissions, owner, group and modification time, as label and value.
+  lines: Vec<(&'static str, Span<'static>)>,
+  /// Where a symlink points.
+  target: Option<String>,
+}
+
+impl Info {
+  fn read(tree: &Tree, root: &Path, id: usize) -> Self {
+    let path = tree.path(root, id);
+    let lines = match fs::symlink_metadata(&path) {
+      Ok(meta) => vec![
+        ("Permissions", text(fmt_mode(meta.mode()))),
+        ("Owner", text(user_name(meta.uid()))),
+        ("Group", text(group_name(meta.gid()))),
+        ("Modified", text(fmt_time(meta.mtime()))),
+      ],
+      Err(e) => vec![("Error", warn(e.to_string()))],
+    };
+
+    let target = fs::read_link(&path).ok().map(|x| tilde(&x));
+    Self { id, lines, target }
+  }
+
+  /// Label and value pairs after the path: the size, what was read, a folder's newest change.
+  fn fields(&self, x: &Node) -> Vec<(&'static str, Span<'static>)> {
+    let size = match x.is_dir {
+      true => format!("{} · {} {}", fmt_size(x.size), fmt_count(x.items), plural(x.items, "item")),
+      false => fmt_size(x.size),
+    };
+
+    let mut out = vec![("Size", text(size))];
+    out.extend(self.lines.iter().cloned());
+    if x.is_dir {
+      out.push(("Newest inside", text(fmt_time(x.mtime))));
+    }
+
+    out
+  }
 }
 
 struct App {
@@ -125,6 +201,10 @@ struct App {
   /// How long the last scan took.
   took: Option<Duration>,
   hits: Hits,
+  /// The info panel under the list, while it is open; it follows the selection.
+  info: Option<Info>,
+  /// The help window is open.
+  help: bool,
 }
 
 impl App {
@@ -132,8 +212,8 @@ impl App {
     let disk = disk_space(&root);
     let (confirm, yes, msg, started, took) =
       (None, true, Span::default(), Some(Instant::now()), None);
-    let (cur, sel, top, offset, page, sort, hits) =
-      (0, NONE, true, 0, 10, Sort::Size, Hits::default());
+    let (cur, sel, top, offset, page, sort, hits, info, help) =
+      (0, NONE, true, 0, 10, Sort::Size, Hits::default(), None, false);
     Self {
       root,
       scan,
@@ -150,6 +230,8 @@ impl App {
       started,
       took,
       hits,
+      info,
+      help,
     }
   }
 
@@ -166,9 +248,13 @@ impl App {
     tree.nodes[self.cur].kids.iter().position(|&x| x == self.sel).unwrap_or(0)
   }
 
-  /// The path of the selected entry, or of the current folder when it is empty.
+  /// The selected entry, or the current folder when it is empty.
+  fn picked(&self) -> usize {
+    if self.sel == NONE { self.cur } else { self.sel }
+  }
+
   fn target(&self, tree: &Tree) -> PathBuf {
-    tree.path(&self.root, if self.sel == NONE { self.cur } else { self.sel })
+    tree.path(&self.root, self.picked())
   }
 
   fn select(&mut self, tree: &Tree, pos: usize) {
@@ -196,6 +282,14 @@ impl App {
       return Action::None;
     }
 
+    if self.help {
+      if let KeyCode::Char('?' | 'q') | KeyCode::Esc | KeyCode::Enter = code {
+        self.help = false;
+      }
+
+      return Action::None;
+    }
+
     let scan = self.scan.clone();
     let mut tree = scan.tree();
     self.refresh(&mut tree);
@@ -212,8 +306,12 @@ impl App {
       KeyCode::Home | KeyCode::Char('g') => self.select(&tree, 0),
       KeyCode::End | KeyCode::Char('G') => self.select(&tree, usize::MAX),
       KeyCode::Right | KeyCode::Enter | KeyCode::Char('l') => self.open(&mut tree),
+      KeyCode::Esc if self.info.is_some() && !self.hits.panel.is_empty() => self.info = None,
       KeyCode::Left | KeyCode::Backspace | KeyCode::Char('h') | KeyCode::Esc => self.back(&tree),
       KeyCode::Char('d') | KeyCode::Delete => self.ask_delete(&tree),
+      KeyCode::Char('i') if self.info.is_some() => self.info = None,
+      KeyCode::Char('i') => self.info = Some(Info::read(&tree, &self.root, self.picked())),
+      KeyCode::Char('?') => self.help = true,
       KeyCode::Char('e') if cfg!(target_os = "macos") => return Action::Reveal(self.target(&tree)),
       KeyCode::Char('c') => {
         self.msg = faint("Copied");
@@ -228,7 +326,8 @@ impl App {
   }
 
   /// A click on a header sorts by it, on a row selects it, on the selected row opens it; the
-  /// wheel moves the selection; in the dialog a click presses a button.
+  /// wheel moves the selection; in the dialog a click presses a button, outside the help window it
+  /// closes it.
   fn handle_mouse(&mut self, m: MouseEvent) -> Action {
     let at = Position::new(m.column, m.row);
     let wheel = match m.kind {
@@ -245,6 +344,14 @@ impl App {
 
       if wheel == 0 && self.hits.no.contains(at) {
         self.confirm = None;
+      }
+
+      return Action::None;
+    }
+
+    if self.help {
+      if wheel == 0 && !self.hits.window.contains(at) {
+        self.help = false;
       }
 
       return Action::None;
@@ -305,8 +412,16 @@ impl App {
     }
   }
 
+  /// The info panel reads its entry again on the next frame.
+  fn reread(&mut self) {
+    if let Some(x) = &mut self.info {
+      x.id = NONE;
+    }
+  }
+
   fn rescan(&mut self, tree: &mut Tree) {
     self.top = true;
+    self.reread();
     let path = tree.path(&self.root, self.cur);
     match self.scan.rescan(tree, self.cur, path) {
       Ok(()) => _ = self.started.get_or_insert_with(Instant::now),
@@ -332,8 +447,9 @@ impl App {
     match res {
       Ok(()) => {
         // less than the entry's size when a hard link to a file in it stays elsewhere
-        let before = tree.nodes[0].size;
+        let (before, parent) = (tree.nodes[0].size, tree.nodes[id].parent);
         tree.detach(id);
+        tree.retime(parent, path.parent().unwrap_or(&path));
         let freed = before.saturating_sub(tree.nodes[0].size);
         self.msg = faint(format!("Deleted {name}, freed {}", fmt_size(freed)));
       }
@@ -348,6 +464,7 @@ impl App {
     }
 
     self.disk = disk_space(&self.root);
+    self.reread();
   }
 
   // MARK: Drawing
@@ -363,38 +480,59 @@ impl App {
     }
 
     let area = f.area();
-    let cur = &tree.nodes[self.cur];
-    // as in macmon: the folder left with its totals dim, `dudl vX` right; the version gives way
-    // first
-    let info = format!(" · {} · {} items", fmt_size(cur.size), fmt_count(cur.items));
-    let version = format!("{} v{}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
-    let path = tilde(&tree.path(&self.root, self.cur));
     let width = area.width as usize;
-    let need = 8 + path.chars().count() + info.chars().count() + version.chars().count();
-    let version = if need <= width { version } else { String::new() };
-    let room = width.saturating_sub(8 + info.chars().count() + version.chars().count());
-    let path = shorten(&path, room);
 
-    let status = match self.started {
-      _ if !self.msg.content.is_empty() => self.msg.clone(),
+    // top left what stays while one moves: the free space and the scan, or a message; `dudl vX`
+    // top right, as in macmon. The version gives way first, then the free space, so the scan time
+    // stays whole
+    let scan = match self.started {
       Some(t) => {
         let spin = SPINNER[(t.elapsed().as_millis() / 100) as usize % SPINNER.len()];
-        faint(format!("{spin} scanning {:.1} s", t.elapsed().as_secs_f64()))
+        dim(format!("{spin} scanning {:.1} s", t.elapsed().as_secs_f64()))
       }
-      None => {
-        let free = self.disk.map(|(free, _)| format!("{} free", fmt_size(free)));
-        let took = self.took.map(|x| format!("scan {:.1} s", x.as_secs_f64()));
-        faint(free.into_iter().chain(took).collect::<Vec<_>>().join(" · "))
-      }
+      None => dim(format!("scan {:.1} s", self.took.unwrap_or_default().as_secs_f64())),
     };
 
-    // the status gives way to the hints, with a dash between them: `╰─ status ─ hints ─╯`
+    let mut top = match self.disk {
+      _ if !self.msg.content.is_empty() => vec![self.msg.clone()],
+      Some((free, total)) => {
+        vec![
+          text(format!("{} free", fmt_size(free))),
+          dim(format!(" of {} · ", fmt_size(total))),
+          scan,
+        ]
+      }
+      None => vec![scan],
+    };
+
+    let version = format!("{} v{}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+    let need = 8 + top.iter().map(Span::width).sum::<usize>();
+    let version = if need + version.chars().count() <= width { version } else { String::new() };
+    let room = width.saturating_sub(8 + version.chars().count());
+    if top.iter().map(Span::width).sum::<usize>() > room {
+      top = top.split_off(top.len() - 1);
+    }
+
+    // bottom left the folder with its totals, where the eye is in a terminal: the totals give way
+    // to the hints, then the path keeps its end, as `╰─ path ─ hints ─╯`
     let hints = hints(HINTS);
-    let room = width.saturating_sub(9 + hints.iter().map(Span::width).sum::<usize>());
-    let mut block = frame().title(left(vec![text(path), dim(info)])).title_bottom(right(hints));
-    if room >= 8 && !status.content.is_empty() {
-      let status = Span::styled(shorten_end(&status.content, room), status.style);
-      block = block.title_bottom(left(vec![status]));
+    let low = width.saturating_sub(9 + hints.iter().map(Span::width).sum::<usize>());
+    let cur = &tree.nodes[self.cur];
+    let path = tilde(&tree.path(&self.root, self.cur));
+    let items = plural(cur.items, "item");
+    let totals = format!(" · {} · {} {items}", fmt_size(cur.size), fmt_count(cur.items));
+    let here = match path.chars().count() + totals.chars().count() <= low {
+      true => vec![text(path), dim(totals)],
+      false => vec![text(shorten(&path, low))],
+    };
+
+    let mut block = frame().title_bottom(right(hints));
+    if room >= 8 {
+      block = block.title(left(fit(top, room)));
+    }
+
+    if low >= 8 {
+      block = block.title_bottom(left(here));
     }
 
     if !version.is_empty() {
@@ -403,6 +541,16 @@ impl App {
 
     let inner = block.inner(area);
     f.render_widget(block, area);
+
+    // the info panel follows the selection under the list, when the list keeps 5 rows
+    let panel = panel_height(area.width);
+    let panel = if self.info.is_some() && inner.height >= panel + 6 { panel } else { 0 };
+    let id = self.picked();
+    if panel > 0 && self.info.as_ref().is_some_and(|x| x.id != id) {
+      self.info = Some(Info::read(&tree, &self.root, id));
+    }
+
+    let inner = Rect { height: inner.height - panel, ..inner };
 
     let h = (inner.height as usize).saturating_sub(1).max(1);
     self.page = h.saturating_sub(1).max(1);
@@ -414,8 +562,9 @@ impl App {
     }
 
     // one blank cell between the columns and each border, as in macmon
-    self.hits =
-      Hits { rows: Rect { y: inner.y + 1, height: h as u16, ..inner }, ..Hits::default() };
+    let rows = Rect { y: inner.y + 1, height: h as u16, ..inner };
+    let panel = Rect { y: inner.bottom(), height: panel, ..area };
+    self.hits = Hits { rows, panel, ..Hits::default() };
     self.draw_rows(f, &tree, inner.inner(Margin::new(1, 0)), busy);
     let kids = &tree.nodes[self.cur].kids;
     if let Some(at) =
@@ -427,12 +576,12 @@ impl App {
       f.buffer_mut().set_style(row, SELECTED);
     }
 
-    // over the right border: `↑` and `↓` at the ends, the thumb between them
+    // over the right border: the thumb alone
     if kids.len() > h && h >= 3 {
       let mut state = ScrollbarState::new(kids.len() - h + 1).position(self.offset);
       let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
-        .begin_symbol(Some("↑"))
-        .end_symbol(Some("↓"))
+        .begin_symbol(None)
+        .end_symbol(None)
         .track_symbol(None)
         .thumb_symbol("┃")
         .style(BORDER)
@@ -441,8 +590,19 @@ impl App {
       f.render_stateful_widget(bar, rows, &mut state);
     }
 
+    if !panel.is_empty()
+      && let Some(info) = &self.info
+    {
+      draw_panel(f, &tree, &self.root, info, panel);
+    }
+
+    // windows over the list and the panel
     if let Some(id) = self.confirm {
       (self.hits.yes, self.hits.no) = draw_confirm(f, &tree, &self.root, id, self.yes);
+    }
+
+    if self.help {
+      self.hits.window = draw_help(f);
     }
   }
 
@@ -460,6 +620,7 @@ impl App {
       return;
     }
 
+    let age = WIDTHS.iter().map(|w| w + 1).sum::<u16>() + NAME <= area.width;
     // bold; the sorted column in the text color with its order, the others dim
     let head = |x: Option<Sort>, name: &str| {
       let (color, name) = match x {
@@ -470,19 +631,22 @@ impl App {
 
       Span::styled(name, Style::new().fg(color).add_modifier(Modifier::BOLD))
     };
-    let header = Row::new([
-      Cell::from(Line::from(head(Some(Sort::Size), "SIZE")).right_aligned()),
-      Cell::from(Line::from(head(None, "%")).right_aligned()),
-      Cell::from(Line::from(head(Some(Sort::Items), "ITEMS")).right_aligned()),
-      Cell::from(head(Some(Sort::Name), "NAME")),
-    ]);
 
+    let header = [
+      Cell::from(Line::from(head(Some(Sort::Items), "ITEMS")).right_aligned()),
+      Cell::from(Line::from(head(None, "AGE")).right_aligned()),
+      Cell::from(Line::from(head(None, "%")).right_aligned()),
+      Cell::from(Line::from(head(Some(Sort::Size), "SIZE")).right_aligned()),
+      Cell::from(head(Some(Sort::Name), "NAME")),
+    ];
+
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |x| x.as_secs() as i64);
     let total = cur.size.max(1) as f64;
     let rows = cur.kids.iter().skip(self.offset).take(area.height as usize).map(|&id| {
       let x = &tree.nodes[id];
       let share = x.size as f64 / total;
       let (size, pct) = match x.size {
-        _ if x.other_fs => (dim("-"), dim("-")),
+        _ if x.other_fs => (dim(DASH), dim(DASH)),
         0 => (dim("0B"), dim("0.0")),
         _ => {
           let color = gradient(share);
@@ -494,7 +658,7 @@ impl App {
       };
 
       let items = match x.items {
-        _ if !x.is_dir || x.other_fs => Span::default(),
+        _ if !x.is_dir || x.other_fs => dim(DASH),
         0 => dim("0"),
         n => text(fmt_count(n)),
       };
@@ -511,19 +675,99 @@ impl App {
         _ => Span::default(),
       };
 
-      Row::new([
-        Cell::from(Line::from(size).right_aligned()),
-        Cell::from(Line::from(pct).right_aligned()),
-        Cell::from(Line::from(items).right_aligned()),
-        Cell::from(Line::from(vec![text(label(x)), note])),
-      ])
+      let when = if x.other_fs { dim(DASH) } else { dim(fmt_age(x.mtime, now)) };
+      let name = if x.is_dir { Span::styled(label(x), FOLDER) } else { text(label(x)) };
+      Row::new(shown(
+        [
+          Cell::from(Line::from(items).right_aligned()),
+          Cell::from(Line::from(when).right_aligned()),
+          Cell::from(Line::from(pct).right_aligned()),
+          Cell::from(Line::from(size).right_aligned()),
+          Cell::from(Line::from(vec![name, note])),
+        ],
+        age,
+      ))
     });
 
-    let cols = Layout::horizontal(WIDTHS).spacing(1).split(Rect { height: 1, ..area });
-    let sorts = [Sort::Size, Sort::Size, Sort::Items, Sort::Name];
-    self.hits.heads = sorts.into_iter().zip(cols.iter().copied()).collect();
-    f.render_widget(Table::new(rows, WIDTHS).header(header), area);
+    let widths: Vec<_> =
+      shown(WIDTHS, age).map(Constraint::Length).chain([Constraint::Fill(1)]).collect();
+    let cols = Layout::horizontal(&widths).spacing(1).split(Rect { height: 1, ..area });
+    let sorts = [Some(Sort::Items), None, Some(Sort::Size), Some(Sort::Size), Some(Sort::Name)];
+    let heads = shown(sorts, age).zip(cols.iter()).filter_map(|(x, &r)| Some((x?, r)));
+    self.hits.heads = heads.collect();
+    f.render_widget(Table::new(rows, widths).header(Row::new(shown(header, age))), area);
   }
+}
+
+/// `cols` without AGE, the second, when it gave way to the name.
+fn shown<T>(cols: impl IntoIterator<Item = T>, age: bool) -> impl Iterator<Item = T> {
+  cols.into_iter().enumerate().filter(move |x| age || x.0 != 1).map(|x| x.1)
+}
+
+/// Rows of the info panel: the divider, the path, then up to 6 fields, two to a row when the
+/// panel is wide enough; the same for every entry, so the list doesn't jump.
+fn panel_height(width: u16) -> u16 {
+  let cols = if width >= 64 { 2 } else { 1 };
+  2 + 6u16.div_ceil(cols)
+}
+
+/// The info panel in `area`, across the frame: a divider joined to its sides with the entry's
+/// name, the path, then labels and values.
+fn draw_panel(f: &mut Frame, tree: &Tree, root: &Path, info: &Info, area: Rect) {
+  let x = &tree.nodes[info.id];
+  let w = usize::from(area.width);
+  let rule = format!("├{}┤", "─".repeat(w.saturating_sub(2)));
+  f.buffer_mut().set_string(area.x, area.y, rule, BORDER);
+  let name = shorten_end(&label(x), w.saturating_sub(8));
+  let title = Rect { x: area.x + 1, width: area.width.saturating_sub(2), height: 1, ..area };
+  f.render_widget(left(vec![heading(name)]), title);
+  f.render_widget(right(hints(&[("esc", "close")])), title);
+
+  // the margins of the list, labels as wide as `Newest inside` and a blank
+  let body = Rect { y: area.y + 1, height: area.height - 1, ..area }.inner(Margin::new(2, 0));
+  let fields = info.fields(x);
+  let cols = if area.width >= 64 { 2 } else { 1 };
+  let col = usize::from(body.width) / cols;
+  // a symlink's target after its path, as in the list
+  let mut path = tilde(&tree.path(root, info.id));
+  if let Some(target) = &info.target {
+    path = format!("{path} → {target}");
+  }
+
+  let path = shorten(&path, usize::from(body.width).saturating_sub(14));
+  let mut lines = vec![Line::from(vec![faint(format!("{:<14}", "Path")), text(path)])];
+  for row in fields.chunks(cols) {
+    let mut spans = vec![];
+    for (k, v) in row {
+      let (value, w) = (shorten(&v.content, col.saturating_sub(15)), col.saturating_sub(14));
+      let value = format!("{value:<w$}");
+      spans.extend([faint(format!("{k:<14}")), Span::styled(value, v.style)]);
+    }
+
+    lines.push(Line::from(spans));
+  }
+
+  f.render_widget(Paragraph::new(lines), body);
+}
+
+/// The help window (`?`): the keys, then the mouse. Returns where it is.
+fn draw_help(f: &mut Frame) -> Rect {
+  let keys = KEYS.iter().filter(|x| x.0 != "e" || cfg!(target_os = "macos"));
+  let mut lines: Vec<_> =
+    keys.map(|&(k, what)| Line::from(vec![key(format!("{k:<12}")), text(what)])).collect();
+  lines.push(Line::default());
+  lines
+    .extend(MOUSE.iter().map(|&(k, what)| Line::from(vec![faint(format!("{k:<12}")), text(what)])));
+
+  let w = 50.min(f.area().width.saturating_sub(4));
+  let block = frame()
+    .title(left(vec![heading("Keys")]))
+    .title_bottom(right(hints(&[("esc", "close")])))
+    .padding(Padding::new(2, 2, 1, 1));
+  let area = centered(f.area(), w, (lines.len() as u16 + 4).min(f.area().height));
+  f.render_widget(Clear, area);
+  f.render_widget(Paragraph::new(lines).block(block), area);
+  area
 }
 
 /// The dialog before a delete, as macmon's popups: the entry, its path and size, Yes and No
@@ -707,7 +951,7 @@ fn centered(area: Rect, w: u16, h: u16) -> Rect {
 }
 
 /// Key hints joined by a dim `|`: a letter key is lit inside its label (`quit`), other keys go
-/// before it.
+/// before it, a key without a label stands alone (`?`).
 fn hints(items: &[(&'static str, &'static str)]) -> Vec<Span<'static>> {
   let mut spans = vec![];
   for (i, &(k, label)) in items.iter().enumerate() {
@@ -716,6 +960,7 @@ fn hints(items: &[(&'static str, &'static str)]) -> Vec<Span<'static>> {
     }
 
     match label.find(k) {
+      _ if label.is_empty() => spans.push(key(k)),
       Some(at) if k.len() == 1 => {
         spans.extend([faint(&label[..at]), key(k), faint(&label[at + 1..])])
       }
@@ -774,6 +1019,29 @@ fn latin(c: char) -> char {
   }
 }
 
+/// `spans` in at most `room` cells: the one that doesn't fit ends in `…`, the rest is left out.
+fn fit(spans: Vec<Span<'static>>, room: usize) -> Vec<Span<'static>> {
+  let mut left = room;
+  let mut out = vec![];
+  for x in spans {
+    let n = x.content.chars().count();
+    if n > left {
+      out.push(Span::styled(shorten_end(&x.content, left), x.style));
+      break;
+    }
+
+    left -= n;
+    out.push(x);
+  }
+
+  out
+}
+
+/// A name's bytes without case, for ties: ASCII only, so a sort allocates nothing.
+fn caseless(x: &Node) -> impl Iterator<Item = u8> + '_ {
+  x.name.as_encoded_bytes().iter().map(u8::to_ascii_lowercase)
+}
+
 /// The end of `text` in at most `room` chars: the end of a path matters more than its start.
 fn shorten(text: &str, room: usize) -> String {
   let n = text.chars().count();
@@ -806,6 +1074,38 @@ fn disk_space(path: &Path) -> Option<(u64, u64)> {
 
   let unit = st.f_frsize as u64;
   Some((st.f_bavail as u64 * unit, st.f_blocks as u64 * unit))
+}
+
+/// The name of group `gid`, or the number when it has none.
+fn group_name(gid: u32) -> String {
+  let mut buf = vec![0; 16 * 1024];
+  // SAFETY: group is plain data, all zeros is a valid value
+  let mut gr: libc::group = unsafe { std::mem::zeroed() };
+  let mut found = std::ptr::null_mut();
+  // SAFETY: the pointers are valid for the call and `buf.len()` is the size of `buf`
+  let rc = unsafe { libc::getgrgid_r(gid, &mut gr, buf.as_mut_ptr(), buf.len(), &mut found) };
+  if rc != 0 || found.is_null() {
+    return gid.to_string();
+  }
+
+  // SAFETY: on success the name is a NUL-terminated string in `buf`
+  unsafe { CStr::from_ptr(gr.gr_name) }.to_string_lossy().into_owned()
+}
+
+/// The name of user `uid`, or the number when it has none.
+fn user_name(uid: u32) -> String {
+  let mut buf = vec![0; 16 * 1024];
+  // SAFETY: passwd is plain data, all zeros is a valid value
+  let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
+  let mut found = std::ptr::null_mut();
+  // SAFETY: the pointers are valid for the call and `buf.len()` is the size of `buf`
+  let rc = unsafe { libc::getpwuid_r(uid, &mut pw, buf.as_mut_ptr(), buf.len(), &mut found) };
+  if rc != 0 || found.is_null() {
+    return uid.to_string();
+  }
+
+  // SAFETY: on success the name is a NUL-terminated string in `buf`
+  unsafe { CStr::from_ptr(pw.pw_name) }.to_string_lossy().into_owned()
 }
 
 /// The name of an entry, a folder with `/` after it.
@@ -861,13 +1161,69 @@ fn fmt_count(n: u64) -> String {
   }
 }
 
+/// Type and permissions as `ls -l` shows them: `drwxr-xr-x`, `lrwxr-xr-x`; setuid, setgid and
+/// sticky turn the x into `s` or `t`, or `S` or `T` without it.
+fn fmt_mode(mode: u32) -> String {
+  let mode = mode as libc::mode_t;
+  let kind = match mode & libc::S_IFMT {
+    libc::S_IFDIR => 'd',
+    libc::S_IFLNK => 'l',
+    libc::S_IFCHR => 'c',
+    libc::S_IFBLK => 'b',
+    libc::S_IFIFO => 'p',
+    libc::S_IFSOCK => 's',
+    _ => '-',
+  };
+
+  let mut out = String::from(kind);
+  for (shift, bit, on) in
+    [(6, libc::S_ISUID, 's'), (3, libc::S_ISGID, 's'), (0, libc::S_ISVTX, 't')]
+  {
+    let rwx = mode >> shift;
+    out.push(if rwx & 4 != 0 { 'r' } else { '-' });
+    out.push(if rwx & 2 != 0 { 'w' } else { '-' });
+    out.push(match (rwx & 1 != 0, mode & bit != 0) {
+      (true, true) => on,
+      (false, true) => on.to_ascii_uppercase(),
+      (true, false) => 'x',
+      (false, false) => '-',
+    });
+  }
+
+  out
+}
+
+/// How long before `now` time `t` was, in at most 4 cells: `now` under an hour and for a time
+/// ahead, then `5h`, `12d`, `11mo`, `3y`.
+fn fmt_age(t: i64, now: i64) -> String {
+  match now.saturating_sub(t) {
+    x if x < HOUR => "now".into(),
+    x if x < DAY => format!("{}h", x / HOUR),
+    x if x < 2 * MONTH => format!("{}d", x / DAY),
+    x if x < 2 * YEAR => format!("{}mo", x / MONTH),
+    x => format!("{}y", x / YEAR),
+  }
+}
+
+/// Time `t` in local time to the minute: `2026-12-07 19:24`.
+fn fmt_time(t: i64) -> String {
+  // SAFETY: tm is plain data, all zeros is a valid value
+  let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+  // SAFETY: both pointers are valid for the call
+  unsafe { libc::localtime_r(&t, &mut tm) };
+  let (year, mon, day) = (tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
+  format!("{year}-{mon:02}-{day:02} {:02}:{:02}", tm.tm_hour, tm.tm_min)
+}
+
 #[cfg(test)]
 mod tests {
+  use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
   use ratatui::Terminal;
   use ratatui::backend::TestBackend;
 
   use super::*;
-  use crate::scan::tests::{scan, tmp};
+  use crate::scan::tests::{scan, set_mtime, tmp};
 
   fn app(dir: &Path) -> App {
     App::new(dir.to_path_buf(), scan(dir))
@@ -895,8 +1251,23 @@ mod tests {
     app.handle_mouse(MouseEvent { kind, column: at.x, row: at.y, modifiers })
   }
 
+  /// Seconds since the epoch of a local time, so a test holds in any time zone.
+  fn local(year: i32, mon: i32, day: i32, hour: i32, min: i32) -> i64 {
+    // SAFETY: tm is plain data, all zeros is a valid value
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    (tm.tm_year, tm.tm_mon, tm.tm_mday, tm.tm_hour, tm.tm_min) =
+      (year - 1900, mon - 1, day, hour, min);
+    tm.tm_isdst = -1;
+    // SAFETY: `tm` is a valid place to read and write
+    unsafe { libc::mktime(&mut tm) }
+  }
+
   fn screen(app: &mut App, width: u16) -> String {
-    let mut term = Terminal::new(TestBackend::new(width, 12)).unwrap();
+    screen_of(app, width, 12)
+  }
+
+  fn screen_of(app: &mut App, width: u16, height: u16) -> String {
+    let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
     term.draw(|f| app.draw(f)).unwrap();
     term.backend().buffer().content.iter().map(|x| x.symbol()).collect()
   }
@@ -929,12 +1300,29 @@ mod tests {
   }
 
   #[test]
+  fn sorts_equal_sizes_by_name_without_case() {
+    let dir = tmp("ties");
+    for name in ["b", "C", "a"] {
+      fs::write(dir.join(name), b"x").unwrap();
+    }
+
+    let mut a = app(&dir);
+    assert_eq!(names(&mut a), ["a", "b", "C"]);
+    press(&mut a, &[KeyCode::Char('s'), KeyCode::Char('s')]);
+    assert_eq!((a.sort, names(&mut a)), (Sort::Items, vec!["a".into(), "b".into(), "C".into()]));
+    fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
   fn deletes_only_after_confirm() {
     let dir = tmp("delete");
     fs::create_dir(dir.join("junk")).unwrap();
     fs::write(dir.join("junk/a"), vec![1; 100_000]).unwrap();
     fs::write(dir.join("junk/b"), vec![1; 100_000]).unwrap();
     fs::write(dir.join("keep"), b"x").unwrap();
+    for x in ["junk/a", "junk/b", "junk", "keep", ""] {
+      set_mtime(&dir.join(x), 1_000_000_000);
+    }
 
     let mut a = app(&dir);
     let before = a.scan.tree().nodes[0].size;
@@ -953,6 +1341,8 @@ mod tests {
     let tree = a.scan.tree();
     assert_eq!(tree.nodes[0].items, 1);
     assert!(tree.nodes[0].size + 200_000 <= before);
+    // the delete changed the folder: its newest change is now
+    assert_eq!(tree.nodes[0].mtime, fs::metadata(&dir).unwrap().mtime());
     assert_eq!(
       a.msg.content,
       format!("Deleted junk/, freed {}", fmt_size(before - tree.nodes[0].size))
@@ -1069,17 +1459,38 @@ mod tests {
     let mut a = app(&dir);
     let shown = screen(&mut a, 160);
     assert!(shown.contains("folder/"), "{shown}");
-    assert!(shown.contains("link → folder/data"), "{shown}");
-    assert!(shown.contains("SIZE ↓     %   ITEMS NAME"), "{shown}");
+    assert!(shown.contains("│   ITEMS  AGE     % SIZE ↓ NAME"), "{shown}");
+    assert!(shown.contains("│       –  now   0.0     0B link → folder/data"), "{shown}");
+    assert!(shown.contains("╭─ ") && shown.contains(" free of "), "{shown}");
     assert!(shown.contains(&format!("dudl v{} ─╮", env!("CARGO_PKG_VERSION"))), "{shown}");
-    assert!(shown.contains(" free · scan 0."), "{shown}");
-    assert!(shown.contains("copy | delete | sort | rescan | quit ─╯"), "{shown}");
+    assert!(shown.contains(&format!("╰─ {} · ", tilde(&dir))), "{shown}");
+    assert!(shown.contains(" · 3 items ─") && shown.contains("─ ? | quit | delete | sort ─╯"));
 
-    // the status gives way to the hints
+    // the version gives way first, then the free space, so the scan time stays whole
+    let narrow = screen(&mut a, 20);
+    assert!(narrow.starts_with("╭─ scan 0.") && !narrow.contains("scan 0…"), "{narrow}");
+
+    // a message takes the top; the path keeps its end
     a.msg = text("Deleted node_modules/, freed 1.5G");
-    let room = hints(HINTS).iter().map(Span::width).sum::<usize>() + 9 + 11;
-    let shown = screen(&mut a, room as u16);
-    assert!(shown.contains("╰─ Deleted no… ─ "), "{shown}");
+    let shown = screen(&mut a, 20);
+    assert!(shown.starts_with("╭─ Deleted nod… ─"), "{shown}");
+    let low = hints(HINTS).iter().map(Span::width).sum::<usize>() + 9 + 10;
+    let shown = screen(&mut a, low as u16);
+    let tail: String = dir.to_string_lossy().chars().rev().take(9).collect();
+    let tail: String = tail.chars().rev().collect();
+    assert!(shown.contains(&format!("╰─ …{tail} ─")), "{shown}");
+
+    // the help window: every key, Finder on macOS only
+    press(&mut a, &[KeyCode::Char('?')]);
+    let shown = screen_of(&mut a, 80, 24);
+    assert!(shown.contains("─ Keys ") && shown.contains("?           this help"), "{shown}");
+    assert_eq!(shown.contains("show in Finder"), cfg!(target_os = "macos"));
+    assert_eq!(press(&mut a, &[KeyCode::Char('q')]), Action::None);
+    assert!(!a.help);
+    press(&mut a, &[KeyCode::Char('?')]);
+    screen(&mut a, 80);
+    click(&mut a, MouseEventKind::Down(MouseButton::Left), Position::new(0, 0));
+    assert!(!a.help);
 
     press(&mut a, &[KeyCode::Char('d')]);
     let shown = screen(&mut a, 160);
@@ -1087,6 +1498,178 @@ mod tests {
     assert!(shown.contains("1 item inside, this cannot be undone"), "{shown}");
     assert!(shown.contains("[ Yes ]   [ No ]"), "{shown}");
     fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn puts_the_size_next_to_the_name_and_drops_age_when_narrow() {
+    let dir = tmp("age");
+    fs::create_dir_all(dir.join("old/a")).unwrap();
+    fs::create_dir_all(dir.join("fresh/b/c")).unwrap();
+    fs::write(dir.join("old/a/file"), b"x").unwrap();
+    fs::write(dir.join("fresh/b/c/file"), b"x").unwrap();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    for x in ["old/a/file", "old/a", "old", "fresh/b/c", "fresh/b", "fresh"] {
+      set_mtime(&dir.join(x), now - 5 * 366 * 86_400);
+    }
+
+    set_mtime(&dir.join("fresh/b/c/file"), now - 3 * 86_400);
+
+    let mut a = app(&dir);
+    // 4 cells of borders and margins, 26 of ITEMS AGE % SIZE, 30 kept for NAME
+    let cases = [
+      (60, "  ITEMS  AGE     % SIZE ↓ NAME", vec!["2", "5y"], vec!["3", "3d"]),
+      (59, "  ITEMS     % SIZE ↓ NAME", vec!["2"], vec!["3"]),
+    ];
+    for (width, head, old, fresh) in cases {
+      let shown = screen(&mut a, width);
+      let lines: Vec<String> =
+        shown.chars().collect::<Vec<_>>().chunks(width.into()).map(String::from_iter).collect();
+      assert!(lines[1].contains(head), "{width}: {}", lines[1]);
+
+      // the first cells, then % and SIZE, then the name
+      for (name, want) in [("old/", old), ("fresh/", fresh)] {
+        let row = lines.iter().find(|x| x.contains(name)).unwrap();
+        let cells: Vec<_> = row.split_whitespace().skip(1).collect();
+        assert_eq!((&cells[..want.len()], cells[want.len() + 2]), (&want[..], name), "{row}");
+      }
+
+      let cell = |r: Rect| {
+        lines[r.y as usize].chars().skip(r.x.into()).take(r.width.into()).collect::<String>()
+      };
+      let heads: Vec<_> =
+        a.hits.heads.iter().map(|&(x, r)| format!("{x:?} {}", cell(r).trim())).collect();
+      assert_eq!(heads, ["Items ITEMS", "Size %", "Size SIZE ↓", "Name NAME"], "{width}");
+    }
+
+    // AGE does not sort
+    screen(&mut a, 60);
+    let left = MouseEventKind::Down(MouseButton::Left);
+    click(&mut a, left, Position::new(12, 1));
+    assert_eq!(a.sort, Sort::Size);
+    fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn shows_info_under_the_list_and_follows_the_selection() {
+    let dir = tmp("info");
+    fs::create_dir(dir.join("folder")).unwrap();
+    fs::write(dir.join("folder/file"), vec![1; 10_000]).unwrap();
+    std::os::unix::fs::symlink("folder/file", dir.join("link")).unwrap();
+    fs::set_permissions(dir.join("folder/file"), fs::Permissions::from_mode(0o640)).unwrap();
+    fs::set_permissions(dir.join("folder"), fs::Permissions::from_mode(0o755)).unwrap();
+    set_mtime(&dir.join("folder/file"), local(2025, 3, 3, 9, 5) as u64);
+    set_mtime(&dir.join("folder"), local(2024, 1, 2, 3, 4) as u64);
+    let meta = fs::metadata(dir.join("folder/file")).unwrap();
+    let (owner, group) = (user_name(meta.uid()), group_name(meta.gid()));
+    let path = format!("info-{}/folder", std::process::id());
+
+    let mut a = app(&dir);
+    press(&mut a, &[KeyCode::Char('s'), KeyCode::Char('i')]);
+    let shown = screen_of(&mut a, 80, 24);
+    let folder = [
+      "├─ folder/ ─",
+      &format!("{path} "),
+      "· 1 item ",
+      "Permissions   drwxr-xr-x",
+      &format!("Owner         {owner}"),
+      &format!("Group         {group}"),
+      "Modified      2024-01-02 03:04",
+      "Newest inside 2025-03-03 09:05",
+    ];
+    for want in folder {
+      assert!(shown.contains(want), "{want}: {shown}");
+    }
+
+    // too short a terminal keeps the list; the delete dialog stays over the panel
+    assert!(!screen(&mut a, 80).contains("Permissions"));
+    press(&mut a, &[KeyCode::Char('d')]);
+    let shown = screen_of(&mut a, 80, 14);
+    assert!(shown.contains("[ Yes ]") && shown.contains("├─ folder/"), "{shown}");
+    press(&mut a, &[KeyCode::Char('n')]);
+
+    // the keys still move, and the panel follows
+    press(&mut a, &[KeyCode::Down]);
+    let shown = screen_of(&mut a, 80, 24);
+    assert!(shown.contains("├─ link ─") && shown.contains("Permissions   l"), "{shown}");
+    assert!(shown.contains("/link → folder/file"), "{shown}");
+
+    press(&mut a, &[KeyCode::Up, KeyCode::Enter]);
+    let shown = screen_of(&mut a, 80, 24);
+    let size = format!("Size          {} ", fmt_size(meta.blocks() * 512));
+    for want in ["├─ file ─", &size, "Permissions   -rw-r-----", "2025-03-03 09:05"] {
+      assert!(shown.contains(want), "{want}: {shown}");
+    }
+
+    // the panel alone, without the bottom border's totals
+    let panel = &shown[shown.find("├─ file").unwrap()..shown.find("╰─").unwrap()];
+    assert!(!panel.contains("item") && !panel.contains("Newest") && !panel.contains(" → "));
+
+    // Esc closes it first, then goes back, and only goes back when it did not fit; `i` and its
+    // Cyrillic key turn it on and off
+    press(&mut a, &[KeyCode::Esc]);
+    assert!(a.info.is_none() && a.cur != 0);
+    press(&mut a, &[KeyCode::Esc, KeyCode::Char('ш')]);
+    assert!(a.cur == 0 && a.info.is_some());
+    screen(&mut a, 80);
+    press(&mut a, &[KeyCode::Enter, KeyCode::Esc]);
+    assert!(a.cur == 0 && a.info.is_some());
+    press(&mut a, &[KeyCode::Char('i')]);
+    assert!(a.info.is_none() && !screen_of(&mut a, 80, 24).contains("Permissions"));
+
+    // in an empty folder it shows the folder, read again on a rescan
+    fs::create_dir(dir.join("empty")).unwrap();
+    press(&mut a, &[KeyCode::Char('r')]);
+    while a.scan.busy() {
+      thread::sleep(Duration::from_millis(5));
+    }
+
+    press(&mut a, &[KeyCode::Char('g'), KeyCode::Enter, KeyCode::Char('i')]);
+    assert!(screen_of(&mut a, 80, 24).contains("├─ empty/ ─"));
+    fs::set_permissions(dir.join("empty"), fs::Permissions::from_mode(0o700)).unwrap();
+    press(&mut a, &[KeyCode::Char('r')]);
+    assert!(screen_of(&mut a, 80, 24).contains("Permissions   drwx------"));
+    fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn formats_modes_like_ls() {
+    let modes = [
+      (0o040755, "drwxr-xr-x"),
+      (0o120755, "lrwxr-xr-x"),
+      (0o100644, "-rw-r--r--"),
+      (0o041777, "drwxrwxrwt"),
+      (0o041770, "drwxrwx--T"),
+      (0o104755, "-rwsr-xr-x"),
+      (0o106644, "-rwSr-Sr--"),
+      (0o102711, "-rwx--s--x"),
+      (0o010600, "prw-------"),
+    ];
+    for (mode, want) in modes {
+      assert_eq!(fmt_mode(mode), want, "{mode:o}");
+    }
+  }
+
+  #[test]
+  fn formats_ages_and_times() {
+    let now = 2_000_000_000;
+    let ages = [
+      (-60, "now"),
+      (HOUR - 1, "now"),
+      (HOUR, "1h"),
+      (DAY - 1, "23h"),
+      (DAY, "1d"),
+      (2 * MONTH - 1, "60d"),
+      (2 * MONTH, "2mo"),
+      (2 * YEAR - 1, "23mo"),
+      (2 * YEAR, "2y"),
+      (100 * YEAR, "100y"),
+    ];
+    for (age, want) in ages {
+      assert_eq!(fmt_age(now - age, now), want, "{age}");
+    }
+
+    assert_eq!(fmt_time(local(2026, 12, 7, 19, 24)), "2026-12-07 19:24");
+    assert_eq!(fmt_time(local(2020, 3, 3, 9, 5)), "2020-03-03 09:05");
   }
 
   #[test]
