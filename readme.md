@@ -1,47 +1,81 @@
-# dudl
+<div align="center">
 
-**Disk usage, deep look: find what takes space and delete it.**
+<img src="docs/brand/header.png" alt="dudl" width="600" />
 
-dudl scans a folder on macOS or Linux, lists what is inside by size while the scan goes on, and deletes what you pick, or moves it to the Trash, after a confirmation. Work in progress.
+**See what fills your disk and delete it, in a terminal**
 
-## Install
+[<img src="https://badges.ws/github/release/vladkens/dudl" alt="version" />](https://github.com/vladkens/dudl/releases)
+[<img src="https://badges.ws/github/license/vladkens/dudl" alt="license" />](https://github.com/vladkens/dudl/blob/main/LICENSE)
+[<img src="https://badges.ws/badge/-/buy%20me%20a%20coffee/ff813f?icon=buymeacoffee&label" alt="donate" />](https://buymeacoffee.com/vladkens)
 
-Install the latest release on macOS (Apple Silicon) or Linux (x86_64, arm64) with one command:
+</div>
+
+dudl (disk usage, deep look) lists what fills a folder by size while the scan is still running, so you can open, look into and delete the biggest things at once. It runs on macOS and Linux, servers over ssh too, like ncdu or gdu.
+
+```sh
+brew install vladkens/tap/dudl
+dudl        # the current folder, biggest first
+dudl ~      # your home folder
+```
+
+## 🌟 Features
+
+- ⚡ **A fast scan**: 2.7 million files in about 7 s on a Mac, the list fills in as it goes
+- 📊 Items, age, share and size by each name; a folder's age is its newest change
+- 🗑️ **Delete for good or move to the Trash**, always after a confirmation
+- 👀 **A file viewer**: code in the terminal's colors, long lines wrapped, binaries in hex
+- 🔎 An info panel under the list with the owner, permissions and dates of the selection
+- ⌨️ Arrows or `h` `j` `k` `l` and the mouse; keys work in Russian and Ukrainian layouts
+- 🎨 **Your terminal's colors**: dudl uses only its theme's ANSI colors
+- 🐧 On a Linux server, `c` copies a path through the terminal, over ssh too
+- 🦀 One Rust binary
+
+Requires macOS on Apple silicon, or Linux on x86-64 or arm64.
+
+## 📥 Installation
+
+```sh
+brew install vladkens/tap/dudl
+```
+
+On Linux, or on a Mac without Homebrew:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/vladkens/dudl/main/scripts/install.sh | sh
 ```
 
-It checks the download's SHA-256 and puts `dudl` into `/usr/local/bin` if you may write there, else into `~/.local/bin`, without sudo. For another release or folder, set `DUDL_VERSION=v0.1.0` or `DUDL_INSTALL_DIR=DIR` before `sh`; `DUDL_VERSION=dev` takes the build of main.
+The script checks the download's SHA-256 and puts `dudl` into `/usr/local/bin` if you may write there, else into `~/.local/bin`, without sudo. `DUDL_VERSION=v0.1.0` or `DUDL_INSTALL_DIR=DIR` before `sh` picks another release or folder; `DUDL_VERSION=dev` takes the build of main.
 
-## Use
+Or from the sources: `git clone https://github.com/vladkens/dudl && cd dudl && make build`.
+
+## 🚀 Usage
 
 ```sh
-dudl [PATH]
+dudl [PATH]   # the current folder by default
 ```
-
-Scans PATH (the current folder by default) without leaving its filesystem and lists what is inside, biggest first. The list fills in while the scan goes on, and keys work from the start, in a Russian or Ukrainian layout too.
 
 - `↑↓` or `j` `k` move, `g` `G` jump to the first or last entry
 - `→` `l` open a folder or view a file, `←` `h` go back
 - `d` delete for good or move to the Trash, after a confirmation
-- `c` copy the path, `e` show in Finder on macOS
-- `i` an info panel under the list that follows the selection: owner, permissions, dates; `Esc` closes it, the help and the delete dialog
-- `s` sort by size, name or item count, `r` rescan the folder, `q` quit, `?` all keys
+- `i` the info panel, `c` copy the path, `e` show in Finder on macOS
+- `s` sort by size, name or item count, `r` rescan, `Esc` close a window, `q` quit
 - mouse: click a header to sort, a row to select, the selected folder to open
 
-Each row shows the items inside (a dash for a file), the age, the share of the folder and the size, next to the name. A folder's age is that of the newest change anywhere inside it; on a narrow terminal the age gives way to the name. The line above the list shows the free disk space and how long the scan took, the one below the open folder with its size and item count.
+`?` in dudl and `dudl --help` list all keys.
 
-A file opens in a viewer: code colored in the terminal's own colors with long lines wrapped, a binary file as a hex dump, a big file by its first megabyte. `←` `h` or `Esc` close it.
+Sizes are allocated space, as `du` counts it: a hard-linked file counts once, and a symlink shows where it points and is not followed. A folder with another filesystem mounted inside is not removed. On Linux the Trash is the one desktops use (`~/.local/share/Trash`, or `.Trash-UID` at the top of another filesystem), which nothing empties on a server. On macOS, give the terminal Full Disk Access to read every folder.
 
-Sizes are allocated space, as `du` counts it: a hard-linked file counts once, a symlink shows where it points and is not followed. A folder with another filesystem mounted inside is not removed. On Linux the path is copied through the terminal (OSC 52), over ssh too, and the Trash is the one desktops use (`~/.local/share/Trash`, or `.Trash-UID` at the top of another filesystem), which nothing empties on a server. On macOS, give the terminal Full Disk Access to read every folder.
+## 🔍 See also
 
-## Build
+- [ncdu](https://dev.yorhel.nl/ncdu), the classic disk usage browser in a terminal
+- [gdu](https://github.com/dundee/gdu), a fast one in Go
+- [dua](https://github.com/Byron/dua-cli), an interactive one in Rust
+- [dust](https://github.com/bootandy/dust), a tree of the biggest folders in Rust
 
-```sh
-make build   # target/release/dudl
-```
+## 🤝 Contributing
 
-## License
+Pull requests are welcome, including ones made with agents: point yours at [AGENTS.md](AGENTS.md).
 
-MIT
+## 📝 License
+
+Distributed under the [MIT License](LICENSE).
