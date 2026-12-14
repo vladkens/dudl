@@ -14,7 +14,7 @@ use ratatui::Frame;
 use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::{Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
+use ratatui::text::{Line, Span, StyledGrapheme};
 use ratatui::widgets::{Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState};
 use syntect::highlighting::{
   Color as Rgba, FontStyle, HighlightIterator, HighlightState, Highlighter, ScopeSelectors,
@@ -570,33 +570,45 @@ fn width(x: &str) -> usize {
   Span::raw(x).width()
 }
 
-/// `line` in rows of `room` columns, `most` of them at most: a character that doesn't fit goes to
-/// the next row; an empty line is one empty row.
+/// `line` in rows of `room` columns, `most` of them at most: a word that doesn't fit goes to the
+/// next row, a word longer than a row is cut where the row ends; an empty line is one empty row.
 fn wrap(line: &Line<'static>, room: usize, most: usize) -> Vec<Vec<Span<'static>>> {
   // a wide character takes 2
   let room = room.max(2);
-  let (mut rows, mut left) = (vec![vec![]], room);
-  for g in line.spans.iter().flat_map(|x| x.styled_graphemes(x.style)) {
+  let (mut rows, mut used) = (vec![vec![]], 0);
+  'graphemes: for g in line.spans.iter().flat_map(|x| x.styled_graphemes(x.style)) {
     let n = width(g.symbol);
-    // one wider than a whole row stays on its own, cut by the screen
-    if n > left && left < room {
+    // the word after the last space moves on, then the row is cut if it still doesn't fit; one
+    // wider than a whole row stays on its own, cut by the screen
+    while used + n > room && used > 0 {
+      let row: &mut Vec<StyledGrapheme> = rows.last_mut().expect("a row");
+      let at = row.iter().rposition(|x| x.symbol == " ").map_or(row.len(), |i| i + 1);
+      let tail = row.split_off(at);
       if rows.len() == most {
-        break;
+        break 'graphemes;
       }
 
-      rows.push(vec![]);
-      left = room;
+      used = tail.iter().map(|x| width(x.symbol)).sum();
+      rows.push(tail);
     }
 
-    left = left.saturating_sub(n);
-    let row: &mut Vec<Span> = rows.last_mut().expect("a row");
-    match row.last_mut() {
-      Some(x) if x.style == g.style => x.content.to_mut().push_str(g.symbol),
-      _ => row.push(Span::styled(g.symbol.to_string(), g.style)),
-    }
+    used += n;
+    rows.last_mut().expect("a row").push(g);
   }
 
-  rows
+  let spans = |row: Vec<StyledGrapheme>| {
+    let mut out: Vec<Span<'static>> = vec![];
+    for g in row {
+      match out.last_mut() {
+        Some(x) if x.style == g.style => x.content.to_mut().push_str(g.symbol),
+        _ => out.push(Span::styled(g.symbol.to_string(), g.style)),
+      }
+    }
+
+    out
+  };
+
+  rows.into_iter().map(spans).collect()
 }
 
 /// The row of `per` bytes at `at`, as `hexdump -C`: the offset, the bytes in groups of 8, then the
@@ -733,13 +745,29 @@ mod tests {
   }
 
   #[test]
-  fn wraps_a_character_wider_than_a_row() {
+  fn wraps_at_a_space_or_where_a_row_ends() {
     let wide = "\u{17d8}";
     assert_eq!(width(wide), 3);
     let rows = wrap(&Line::from(format!("a{wide}bc")), 2, usize::MAX);
     let rows: Vec<String> =
       rows.iter().map(|x| x.iter().map(|x| x.content.as_ref()).collect()).collect();
     assert_eq!(rows, ["a", wide, "bc"]);
+
+    // at a space, when the row has one
+    let rows = wrap(&Line::from("one two  three averyveryverylongword"), 10, usize::MAX);
+    let rows: Vec<String> =
+      rows.iter().map(|x| x.iter().map(|x| x.content.as_ref()).collect()).collect();
+    assert_eq!(rows, ["one two  ", "three ", "averyveryv", "erylongwor", "d"]);
+
+    // the same rows when fewer are asked for, a word moved on cut if it still doesn't fit
+    for (line, most, want) in
+      [("one two  three", 1, vec!["one two  "]), (" abcdefghi界", 9, vec![" ", "abcdefghi", "界"])]
+    {
+      let rows = wrap(&Line::from(line), 10, most);
+      let rows: Vec<String> =
+        rows.iter().map(|x| x.iter().map(|x| x.content.as_ref()).collect()).collect();
+      assert_eq!(rows, want, "{line}");
+    }
 
     // a plain line has its text for every row on screen
     let src = format!("{}ab\n", wide.repeat(4));
