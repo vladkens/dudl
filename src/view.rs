@@ -100,10 +100,12 @@ pub struct View {
   len: u64,
   read: usize,
   body: Body,
-  /// The first line, or hex row, on screen.
+  /// The first line, or hex row, on screen, from its row `sub` when it wraps.
   top: usize,
-  /// Rows on screen and bytes in a hex row, in the last frame.
+  sub: usize,
+  /// Rows on screen, columns for a line and bytes in a hex row, in the last frame.
   page: usize,
+  room: usize,
   per: usize,
 }
 
@@ -123,6 +125,9 @@ struct Text {
   reach: usize,
   /// The parser after the last colored line.
   state: (ParseState, HighlightState),
+  /// Rows each line takes at `wide` columns, as far as they were measured; 0 when not yet.
+  heights: Vec<usize>,
+  wide: usize,
 }
 
 impl View {
@@ -151,7 +156,7 @@ impl View {
       None => Body::Hex(data),
     };
 
-    Self { path, len, read, body, top: 0, page: 1, per: 16 }
+    Self { path, len, read, body, top: 0, sub: 0, page: 1, room: 80, per: 16 }
   }
 
   /// Lines, or hex rows, in what was read.
@@ -172,29 +177,81 @@ impl View {
 
   /// Moves through the file on a key; `true` when the key goes back to the list.
   pub fn handle_key(&mut self, code: KeyCode) -> bool {
-    let page = self.page.max(1);
+    let page = self.page.max(1) as isize;
     match code {
       KeyCode::Esc | KeyCode::Left | KeyCode::Backspace | KeyCode::Char('h' | 'q') => return true,
-      KeyCode::Up | KeyCode::Char('k') => self.top = self.top.saturating_sub(1),
-      KeyCode::Down | KeyCode::Char('j') => self.top = self.top.saturating_add(1),
-      KeyCode::PageUp => self.top = self.top.saturating_sub(page),
-      KeyCode::PageDown | KeyCode::Char(' ') => self.top = self.top.saturating_add(page),
-      KeyCode::Home | KeyCode::Char('g') => self.top = 0,
-      KeyCode::End | KeyCode::Char('G') => self.top = usize::MAX,
+      KeyCode::Up | KeyCode::Char('k') => self.scroll(-1),
+      KeyCode::Down | KeyCode::Char('j') => self.scroll(1),
+      KeyCode::PageUp => self.scroll(-page),
+      KeyCode::PageDown | KeyCode::Char(' ') => self.scroll(page),
+      KeyCode::Home | KeyCode::Char('g') => (self.top, self.sub) = (0, 0),
+      KeyCode::End | KeyCode::Char('G') => (self.top, self.sub) = self.last(),
       _ => {}
     }
 
-    self.clamp();
     false
   }
 
+  /// Moves by `by` rows on screen: into a wrapped line, then on to the next.
   pub fn scroll(&mut self, by: isize) {
-    self.top = self.top.saturating_add_signed(by);
+    let mut n = if self.rows() == 0 { 0 } else { by.unsigned_abs() };
+    while n > 0 {
+      if by > 0 {
+        let step = n.min(self.height(self.top) - 1 - self.sub);
+        (self.sub, n) = (self.sub + step, n - step);
+        if n == 0 || self.top + 1 >= self.rows() {
+          break;
+        }
+
+        (self.top, self.sub, n) = (self.top + 1, 0, n - 1);
+      } else {
+        let step = n.min(self.sub);
+        (self.sub, n) = (self.sub - step, n - step);
+        if n == 0 || self.top == 0 {
+          break;
+        }
+
+        self.top -= 1;
+        (self.sub, n) = (self.height(self.top) - 1, n - 1);
+      }
+    }
+
     self.clamp();
   }
 
+  /// Rows line, or hex row, `i` takes on screen.
+  fn height(&mut self, i: usize) -> usize {
+    let room = self.room;
+    match &mut self.body {
+      Body::Text(x) => x.height(i, room),
+      Body::Hex(_) => 1,
+    }
+  }
+
+  /// Where the screen starts with the end of the file at its bottom.
+  fn last(&mut self) -> (usize, usize) {
+    let mut rows = 0;
+    for i in (0..self.rows()).rev() {
+      let n = self.height(i);
+      if rows + n >= self.page {
+        return (i, rows + n - self.page);
+      }
+
+      rows += n;
+    }
+
+    (0, 0)
+  }
+
   fn clamp(&mut self) {
-    self.top = self.top.min(self.rows().saturating_sub(self.page));
+    if self.rows() == 0 {
+      (self.top, self.sub) = (0, 0);
+      return;
+    }
+
+    self.top = self.top.min(self.rows() - 1);
+    self.sub = self.sub.min(self.height(self.top) - 1);
+    (self.top, self.sub) = (self.top, self.sub).min(self.last());
   }
 
   pub fn draw(&mut self, f: &mut Frame) {
@@ -211,8 +268,21 @@ impl View {
 
     self.per = per;
 
+    let gutter = match &self.body {
+      Body::Text(x) => x.lines.len().to_string().len() + 3,
+      Body::Hex(_) => 0,
+    };
+
     self.page = usize::from(inner.height).max(1);
+    self.room = usize::from(inner.width).saturating_sub(gutter);
     self.clamp();
+    let (lines, end) = match &mut self.body {
+      Body::Text(x) => x.screen(self.top, self.sub, self.page, self.room),
+      Body::Hex(x) => {
+        let end = x.len().div_ceil(per).min(self.top + self.page);
+        ((self.top..end).map(|i| hex_row(x, i * per, per)).collect(), end)
+      }
+    };
 
     // as the list: the path left with what it is dim, `dudl vX` right; the version gives way first,
     // then the path keeps its end
@@ -235,7 +305,6 @@ impl View {
     let path = crate::tui::shorten(&path, room);
 
     let rows = self.rows();
-    let end = rows.min(self.top + self.page);
     let at = match &self.body {
       _ if rows == 0 => "empty file".into(),
       Body::Text(_) => format!("lines {}–{end} of {rows}", self.top + 1),
@@ -256,16 +325,12 @@ impl View {
     }
 
     f.render_widget(block, area);
-    let lines = match &mut self.body {
-      Body::Text(x) => x.screen(self.top, end, usize::from(inner.width)),
-      Body::Hex(x) => (self.top..end).map(|i| hex_row(x, i * per, per)).collect(),
-    };
-
     f.render_widget(Paragraph::new(lines), inner);
 
     // over the right border: the thumb alone
-    if rows > self.page && self.page >= 3 {
-      let mut state = ScrollbarState::new(rows - self.page + 1).position(self.top);
+    let (last, _) = self.last();
+    if last > 0 && self.page >= 3 {
+      let mut state = ScrollbarState::new(last + 1).position(self.top);
       let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
         .begin_symbol(None)
         .end_symbol(None)
@@ -309,34 +374,70 @@ impl Text {
 
     let high = HighlightState::new(&Highlighter::new(theme()), ScopeStack::new());
     let state = (ParseState::new(syntax), high);
-    Self { src, lines, syntax: &syntax.name, colored: vec![], reach, state }
+    let heights = vec![0; lines.len()];
+    Self { src, lines, syntax: &syntax.name, colored: vec![], reach, state, heights, wide: 0 }
   }
 
-  /// Lines `top..end` with a gutter of line numbers, cut to `width`; lines not colored yet within
-  /// the budget show plain until a later frame.
-  fn screen(&mut self, top: usize, end: usize, width: usize) -> Vec<Line<'static>> {
+  /// Rows from row `sub` of line `top` on, `page` of them at most, with a gutter of line numbers;
+  /// lines not colored yet within the budget show plain until a later frame. Also the line after
+  /// the last one on screen.
+  fn screen(
+    &mut self,
+    top: usize,
+    sub: usize,
+    page: usize,
+    room: usize,
+  ) -> (Vec<Line<'static>>, usize) {
     if top < self.reach {
-      self.color(end, BUDGET);
+      self.color(top + page, BUDGET);
     }
 
     let gutter = self.lines.len().to_string().len();
-    let room = width.saturating_sub(gutter + 3);
-    (top..end)
-      .map(|i| {
-        let mut spans = vec![dim(format!("{:>gutter$} ", i + 1)), Span::styled("│ ", BORDER)];
-        let plain;
-        let line = match self.colored.get(i) {
-          Some(x) => x,
-          None => {
-            plain = Line::from(text(clean(&self.src[self.lines[i].clone()], &mut 0, room + 1)));
-            &plain
-          }
-        };
+    let (mut out, mut i) = (vec![], top);
+    while out.len() < page && i < self.lines.len() {
+      let skip = if i == top { sub } else { 0 };
+      let rows = self.wrap(i, room, skip + page - out.len());
+      for (k, row) in rows.into_iter().enumerate().skip(skip) {
+        // the number on the first row of a line only
+        let n = if k == 0 { (i + 1).to_string() } else { String::new() };
+        let mut spans = vec![dim(format!("{n:>gutter$} ")), Span::styled("│ ", BORDER)];
+        spans.extend(row);
+        out.push(Line::from(spans));
+      }
 
-        spans.extend(cut(line, room));
-        Line::from(spans)
-      })
-      .collect()
+      i += 1;
+    }
+
+    (out, i)
+  }
+
+  /// Rows line `i` takes at `room` columns.
+  fn height(&mut self, i: usize, room: usize) -> usize {
+    if self.wide != room {
+      self.heights.fill(0);
+      self.wide = room;
+    }
+
+    if self.heights[i] == 0 {
+      self.heights[i] = self.wrap(i, room, usize::MAX).len();
+    }
+
+    self.heights[i]
+  }
+
+  /// Line `i` in rows of `room` columns, `most` of them at most.
+  fn wrap(&self, i: usize, room: usize, most: usize) -> Vec<Vec<Span<'static>>> {
+    let plain;
+    let line = match self.colored.get(i) {
+      Some(x) => x,
+      None => {
+        let max = most.saturating_add(1).saturating_mul(room);
+        plain = Line::from(text(clean(&self.src[self.lines[i].clone()], &mut 0, max)));
+        &plain
+      }
+    };
+
+    wrap(line, room, most)
   }
 
   /// Colors the lines up to `end`, for at most `budget`.
@@ -463,31 +564,32 @@ fn width(x: &str) -> usize {
   Span::raw(x).width()
 }
 
-/// `line` cut to `room` columns, the last one a dim `…` when the rest doesn't fit.
-fn cut(line: &Line<'static>, room: usize) -> Vec<Span<'static>> {
-  let graphemes = || line.spans.iter().flat_map(|x| x.styled_graphemes(x.style));
-  if graphemes().map(|g| width(g.symbol)).sum::<usize>() <= room {
-    return line.spans.clone();
-  }
-
-  let mut left = room.saturating_sub(1);
-  let mut out: Vec<Span> = vec![];
-  for g in graphemes() {
+/// `line` in rows of `room` columns, `most` of them at most: a character that doesn't fit goes to
+/// the next row; an empty line is one empty row.
+fn wrap(line: &Line<'static>, room: usize, most: usize) -> Vec<Vec<Span<'static>>> {
+  // a wide character takes 2
+  let room = room.max(2);
+  let (mut rows, mut left) = (vec![vec![]], room);
+  for g in line.spans.iter().flat_map(|x| x.styled_graphemes(x.style)) {
     let n = width(g.symbol);
     if n > left {
-      break;
+      if rows.len() == most {
+        break;
+      }
+
+      rows.push(vec![]);
+      left = room;
     }
 
     left -= n;
-    match out.last_mut() {
+    let row: &mut Vec<Span> = rows.last_mut().expect("a row");
+    match row.last_mut() {
       Some(x) if x.style == g.style => x.content.to_mut().push_str(g.symbol),
-      _ => out.push(Span::styled(g.symbol.to_string(), g.style)),
+      _ => row.push(Span::styled(g.symbol.to_string(), g.style)),
     }
   }
 
-  // in the last column, past a wide character that didn't fit
-  out.push(dim(format!("{:left$}…", "")));
-  out
+  rows
 }
 
 /// The row of `per` bytes at `at`, as `hexdump -C`: the offset, the bytes in groups of 8, then the
@@ -598,15 +700,15 @@ mod tests {
   }
 
   #[test]
-  fn marks_a_line_cut_at_the_edge() {
+  fn wraps_a_long_line() {
     // 40 columns less the frame, its margins and the gutter `1 │ `
     let room = 40 - 4 - 4;
     for name in ["a.txt", "a.rs"] {
       let src = format!("{}\n{}\n", "a".repeat(room), "b".repeat(room + 1));
       let mut v = View::new(name.into(), src.len() as u64, src.into());
       let all = shown(&screen(&mut v, 40, 6));
-      let (fits, cut) = (format!("{} │", "a".repeat(room)), format!("{}… │", "b".repeat(room - 1)));
-      assert!(all.contains(&fits) && all.contains(&cut), "{name}: {all}");
+      let want = format!("│ 1 │ {} ││ 2 │ {} ││   │ b ", "a".repeat(room), "b".repeat(room));
+      assert!(all.contains(&want) && all.contains("lines 1–2 of 2"), "{name}: {all}");
     }
 
     // by columns: a CJK character or an emoji takes two, a tab stop counts them
@@ -616,10 +718,42 @@ mod tests {
       let src = format!("{wide}\tx\n{}\n", wide.repeat(room / 2 + 1));
       let mut v = View::new(name.into(), src.len() as u64, src.into());
       let all = shown(&screen(&mut v, 40, 6));
-      let (tab, cut) =
-        (format!("1 │ {wide}   x "), format!("{} … │", format!("{wide} ").repeat(15)));
-      assert!(all.contains(&tab) && all.contains(&cut), "{name} {wide}: {all}");
+      let row = format!("{wide} ").repeat(room / 2);
+      let want = format!("│ 1 │ {wide}   x ");
+      let want = [want, format!("│ 2 │ {row} │"), format!("│   │ {wide}  ")];
+      assert!(want.iter().all(|x| all.contains(x)), "{name} {wide}: {all}");
     }
+  }
+
+  #[test]
+  fn scrolls_through_a_wrapped_line() {
+    // 4 rows of 32 columns: the long line takes 5
+    let src = format!("short\n{}\nend\n", "x".repeat(32 * 5));
+    let mut v = View::new("a.txt".into(), src.len() as u64, src.into());
+    let all = shown(&screen(&mut v, 40, 6));
+    assert!(all.contains("1 │ short") && all.contains("lines 1–2 of 3"), "{all}");
+
+    let at = |v: &mut View, k: char| {
+      v.handle_key(KeyCode::Char(k));
+      (v.top, v.sub)
+    };
+
+    assert_eq!([at(&mut v, 'j'), at(&mut v, 'j'), at(&mut v, 'k')], [(1, 0), (1, 1), (1, 0)]);
+
+    // the end at the bottom: the last 3 rows of the long line, then the last line
+    assert_eq!(at(&mut v, 'G'), (1, 2));
+    let all = shown(&screen(&mut v, 40, 6));
+    assert!(all.contains("│   │ xxx") && all.contains("3 │ end"), "{all}");
+    assert!(!all.contains("short"), "{all}");
+    assert_eq!(at(&mut v, 'j'), (1, 2));
+    v.scroll(-4);
+    assert_eq!((v.top, v.sub), (0, 0));
+
+    // wider, the long line takes 4 rows and the end moves up
+    v.handle_key(KeyCode::Char('G'));
+    screen(&mut v, 50, 6);
+    assert_eq!((v.top, v.sub), (1, 1));
+    assert!(v.handle_key(KeyCode::Char('h')) && v.handle_key(KeyCode::Esc));
   }
 
   #[test]
