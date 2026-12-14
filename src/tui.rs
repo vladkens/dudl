@@ -50,10 +50,11 @@ const KEYS: &[(&str, &str)] = &[
   ("↑↓ j k", "move"),
   ("PgUp PgDn", "move a page"),
   ("g G", "first, last"),
-  ("→ l Enter", "open a folder or view a file"),
-  ("← h Bksp", "back"),
+  ("→ l", "open a folder or view a file"),
+  ("← h", "back"),
   ("d", "delete, after a confirmation"),
   ("i", "info panel: owner, permissions, dates"),
+  ("esc", "close the panel or a window"),
   ("e", "show in Finder"),
   ("c", "copy the path"),
   ("s", "sort by size, name, items"),
@@ -132,8 +133,6 @@ struct Hits {
   no: Rect,
   /// The open help window.
   window: Rect,
-  /// The info panel, empty when it is closed or did not fit.
-  panel: Rect,
 }
 
 /// The entry the info panel shows, with what was read of it when it was selected.
@@ -273,12 +272,13 @@ impl App {
       x => x,
     };
 
-    if let Some(view) = &mut self.view {
-      let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-      if code == KeyCode::Char('q') || code == KeyCode::Char('c') && ctrl {
-        return Action::Quit;
-      }
+    // one key does one thing everywhere: q quits from a window too, Esc closes it
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    if code == KeyCode::Char('q') || code == KeyCode::Char('c') && ctrl {
+      return Action::Quit;
+    }
 
+    if let Some(view) = &mut self.view {
       if view.handle_key(code) {
         self.view = None;
       }
@@ -290,9 +290,8 @@ impl App {
       match code {
         KeyCode::Char('y') => return Action::Delete,
         KeyCode::Enter if self.yes => return Action::Delete,
-        KeyCode::Char('n' | 'q') | KeyCode::Esc | KeyCode::Enter => self.confirm = None,
-        KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab => self.yes = !self.yes,
-        KeyCode::Char('h' | 'l') => self.yes = !self.yes,
+        KeyCode::Char('n') | KeyCode::Esc | KeyCode::Enter => self.confirm = None,
+        KeyCode::Left | KeyCode::Right | KeyCode::Char('h' | 'l') => self.yes = !self.yes,
         _ => {}
       }
 
@@ -300,7 +299,7 @@ impl App {
     }
 
     if self.help {
-      if let KeyCode::Char('?' | 'q') | KeyCode::Esc | KeyCode::Enter = code {
+      if let KeyCode::Char('?') | KeyCode::Esc = code {
         self.help = false;
       }
 
@@ -314,18 +313,16 @@ impl App {
 
     let pos = self.pos(&tree);
     match code {
-      KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => return Action::Quit,
-      KeyCode::Char('q') => return Action::Quit,
       KeyCode::Up | KeyCode::Char('k') => self.select(&tree, pos.saturating_sub(1)),
       KeyCode::Down | KeyCode::Char('j') => self.select(&tree, pos + 1),
       KeyCode::PageUp => self.select(&tree, pos.saturating_sub(self.page)),
       KeyCode::PageDown => self.select(&tree, pos + self.page),
-      KeyCode::Home | KeyCode::Char('g') => self.select(&tree, 0),
-      KeyCode::End | KeyCode::Char('G') => self.select(&tree, usize::MAX),
-      KeyCode::Right | KeyCode::Enter | KeyCode::Char('l') => self.open(&mut tree),
-      KeyCode::Esc if self.info.is_some() && !self.hits.panel.is_empty() => self.info = None,
-      KeyCode::Left | KeyCode::Backspace | KeyCode::Char('h') | KeyCode::Esc => self.back(&tree),
-      KeyCode::Char('d') | KeyCode::Delete => self.ask_delete(&tree),
+      KeyCode::Char('g') => self.select(&tree, 0),
+      KeyCode::Char('G') => self.select(&tree, usize::MAX),
+      KeyCode::Right | KeyCode::Char('l') => self.open(&mut tree),
+      KeyCode::Left | KeyCode::Char('h') => self.back(&tree),
+      KeyCode::Esc => self.info = None,
+      KeyCode::Char('d') => self.ask_delete(&tree),
       KeyCode::Char('i') if self.info.is_some() => self.info = None,
       KeyCode::Char('i') => self.info = Some(Info::read(&tree, &self.root, self.picked())),
       KeyCode::Char('?') => self.help = true,
@@ -605,7 +602,7 @@ impl App {
     // one blank cell between the columns and each border, as in macmon
     let rows = Rect { y: inner.y + 1, height: h as u16, ..inner };
     let panel = Rect { y: inner.bottom(), height: panel, ..area };
-    self.hits = Hits { rows, panel, ..Hits::default() };
+    self.hits = Hits { rows, ..Hits::default() };
     self.draw_rows(f, &tree, inner.inner(Margin::new(1, 0)), busy);
     let kids = &tree.nodes[self.cur].kids;
     if let Some(at) =
@@ -1346,10 +1343,13 @@ mod tests {
     press(&mut a, &[KeyCode::Esc]);
     assert!(a.view.is_none());
 
-    press(&mut a, &[KeyCode::Up, KeyCode::Enter]);
+    press(&mut a, &[KeyCode::Up, KeyCode::Right]);
     assert_eq!(a.cur, big);
     assert_eq!(names(&mut a), ["data"]);
 
+    // arrows and their letters move, the other keys don't
+    press(&mut a, &[KeyCode::Backspace, KeyCode::Esc, KeyCode::Home]);
+    assert_eq!(a.cur, big);
     press(&mut a, &[KeyCode::Left]);
     assert_eq!((a.cur, a.sel), (0, big));
 
@@ -1451,7 +1451,7 @@ mod tests {
 
     let mut a = app(&dir);
     let before = a.scan.tree().nodes[0].size;
-    press(&mut a, &[KeyCode::Enter, KeyCode::Down, KeyCode::Char('d'), KeyCode::Enter]);
+    press(&mut a, &[KeyCode::Right, KeyCode::Down, KeyCode::Char('d'), KeyCode::Enter]);
     let id = a.confirm.take().unwrap();
     a.delete(id);
     assert_eq!(names(&mut a), ["kept"]);
@@ -1517,7 +1517,7 @@ mod tests {
     assert_eq!(press(&mut a, &[KeyCode::Char('e')]), finder);
 
     // in an empty folder, the folder
-    press(&mut a, &[KeyCode::Enter]);
+    press(&mut a, &[KeyCode::Right]);
     assert_eq!(press(&mut a, &[KeyCode::Char('c')]), Action::Copy(dir.join("empty")));
     fs::remove_dir_all(&dir).unwrap();
   }
@@ -1577,9 +1577,11 @@ mod tests {
     let shown = screen_of(&mut a, 80, 24);
     assert!(shown.contains("─ Keys ") && shown.contains("?           this help"), "{shown}");
     assert_eq!(shown.contains("show in Finder"), cfg!(target_os = "macos"));
-    assert_eq!(press(&mut a, &[KeyCode::Char('q')]), Action::None);
+    assert_eq!(press(&mut a, &[KeyCode::Enter]), Action::None);
+    assert!(a.help);
+    press(&mut a, &[KeyCode::Esc]);
     assert!(!a.help);
-    press(&mut a, &[KeyCode::Char('?')]);
+    assert_eq!(press(&mut a, &[KeyCode::Char('?'), KeyCode::Char('q')]), Action::Quit);
     screen(&mut a, 80);
     click(&mut a, MouseEventKind::Down(MouseButton::Left), Position::new(0, 0));
     assert!(!a.help);
@@ -1685,7 +1687,7 @@ mod tests {
     assert!(shown.contains("├─ link ─") && shown.contains("Permissions   l"), "{shown}");
     assert!(shown.contains("/link → folder/file"), "{shown}");
 
-    press(&mut a, &[KeyCode::Up, KeyCode::Enter]);
+    press(&mut a, &[KeyCode::Up, KeyCode::Right]);
     let shown = screen_of(&mut a, 80, 24);
     let size = format!("Size          {} ", fmt_size(meta.blocks() * 512));
     for want in ["├─ file ─", &size, "Permissions   -rw-r-----", "2025-03-03 09:05"] {
@@ -1696,14 +1698,10 @@ mod tests {
     let panel = &shown[shown.find("├─ file").unwrap()..shown.find("╰─").unwrap()];
     assert!(!panel.contains("item") && !panel.contains("Newest") && !panel.contains(" → "));
 
-    // Esc closes it first, then goes back, and only goes back when it did not fit; `i` and its
-    // Cyrillic key turn it on and off
+    // Esc closes it and stays in the folder; `i` and its Cyrillic key turn it on and off
     press(&mut a, &[KeyCode::Esc]);
     assert!(a.info.is_none() && a.cur != 0);
-    press(&mut a, &[KeyCode::Esc, KeyCode::Char('ш')]);
-    assert!(a.cur == 0 && a.info.is_some());
-    screen(&mut a, 80);
-    press(&mut a, &[KeyCode::Enter, KeyCode::Esc]);
+    press(&mut a, &[KeyCode::Left, KeyCode::Char('ш')]);
     assert!(a.cur == 0 && a.info.is_some());
     press(&mut a, &[KeyCode::Char('i')]);
     assert!(a.info.is_none() && !screen_of(&mut a, 80, 24).contains("Permissions"));
@@ -1715,7 +1713,7 @@ mod tests {
       thread::sleep(Duration::from_millis(5));
     }
 
-    press(&mut a, &[KeyCode::Char('g'), KeyCode::Enter, KeyCode::Char('i')]);
+    press(&mut a, &[KeyCode::Char('g'), KeyCode::Right, KeyCode::Char('i')]);
     assert!(screen_of(&mut a, 80, 24).contains("├─ empty/ ─"));
     fs::set_permissions(dir.join("empty"), fs::Permissions::from_mode(0o700)).unwrap();
     press(&mut a, &[KeyCode::Char('r')]);

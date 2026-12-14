@@ -18,11 +18,12 @@ and lists what is inside, biggest first.
 
 Keys:
   ↑↓ j k     move              d       delete, after a confirmation
-  → l Enter  open, view file   e       show in Finder (macOS)
-  ← h Bksp   back              c       copy the path
+  → l        open, view file   e       show in Finder (macOS)
+  ← h        back              c       copy the path
   g G        first, last       s       sort by size, name, items
   i          info panel        r       rescan this folder
-  q          quit              ?       keys and mouse
+  esc        close panel       q       quit
+                               ?       keys and mouse
 
 Mouse: click a header to sort, a row to select, the selected folder to open;
 the wheel moves the selection.

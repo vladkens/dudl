@@ -23,9 +23,9 @@ dudl [PATH]
 Scans PATH (the current folder by default) without leaving its filesystem and lists what is inside, biggest first. The list fills in while the scan goes on, and keys work from the start, in a Russian or Ukrainian layout too.
 
 - `↑↓` or `j` `k` move, `g` `G` jump to the first or last entry
-- `→` `l` `Enter` open a folder or view a file, `←` `h` `Backspace` `Esc` go back
+- `→` `l` open a folder or view a file, `←` `h` go back
 - `d` delete after a confirmation, `c` copy the path, `e` show in Finder on macOS
-- `i` an info panel under the list that follows the selection: owner, permissions, dates
+- `i` an info panel under the list that follows the selection: owner, permissions, dates; `Esc` closes it, the help and the delete dialog
 - `s` sort by size, name or item count, `r` rescan the folder, `q` quit, `?` all keys
 - mouse: click a header to sort, a row to select, the selected folder to open
 
