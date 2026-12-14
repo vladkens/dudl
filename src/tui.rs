@@ -20,6 +20,7 @@ use ratatui::crossterm::event::{
 use ratatui::crossterm::execute;
 use ratatui::layout::{Constraint, Flex, Layout, Margin, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
+use ratatui::symbols::border;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
   Block, BorderType, Cell, Clear, Padding, Paragraph, Row, Scrollbar, ScrollbarOrientation,
@@ -552,7 +553,7 @@ impl App {
     }
 
     // bottom left the folder with its totals, where the eye is in a terminal: the totals give way
-    // to the hints, then the path keeps its end, as `╰─ path ─ hints ─╯`
+    // to the hints, then the path keeps its end, as `── path ─ hints ──`
     let hints = hints(HINTS);
     let low = width.saturating_sub(9 + hints.iter().map(Span::width).sum::<usize>());
     let cur = &tree.nodes[self.cur];
@@ -564,7 +565,7 @@ impl App {
       false => vec![text(shorten(&path, low))],
     };
 
-    let mut block = frame().title_bottom(right(hints));
+    let mut block = rule().title_bottom(right(hints));
     if room >= 8 {
       block = block.title(left(fit(top, room)));
     }
@@ -599,18 +600,18 @@ impl App {
       self.offset = pos + 1 - h;
     }
 
-    // one blank cell between the columns and each border, as in macmon
-    let rows = Rect { y: inner.y + 1, height: h as u16, ..inner };
+    // the columns between the blank sides, the rows from edge to edge
+    let rows = Rect { y: inner.y + 1, height: h as u16, ..area };
     let panel = Rect { y: inner.bottom(), height: panel, ..area };
     self.hits = Hits { rows, ..Hits::default() };
-    self.draw_rows(f, &tree, inner.inner(Margin::new(1, 0)), busy);
+    self.draw_rows(f, &tree, inner, busy);
     let kids = &tree.nodes[self.cur].kids;
     if let Some(at) =
       kids.iter().position(|&x| x == self.sel).and_then(|x| x.checked_sub(self.offset))
       && at < h
     {
-      // from border to border, so the row reads as one bar
-      let row = Rect { y: inner.y + 1 + at as u16, height: 1, ..inner };
+      // from edge to edge, so the row reads as one bar
+      let row = Rect { y: inner.y + 1 + at as u16, height: 1, ..area };
       f.buffer_mut().set_style(row, SELECTED);
     }
 
@@ -749,20 +750,19 @@ fn panel_height(width: u16) -> u16 {
   2 + 6u16.div_ceil(cols)
 }
 
-/// The info panel in `area`, across the frame: a divider joined to its sides with the entry's
-/// name, the path, then labels and values.
+/// The info panel in `area`, across the screen: a line as the ones above and below with the
+/// entry's name, the path, then labels and values.
 fn draw_panel(f: &mut Frame, tree: &Tree, root: &Path, info: &Info, area: Rect) {
   let x = &tree.nodes[info.id];
   let w = usize::from(area.width);
-  let rule = format!("├{}┤", "─".repeat(w.saturating_sub(2)));
-  f.buffer_mut().set_string(area.x, area.y, rule, BORDER);
+  f.buffer_mut().set_string(area.x, area.y, "─".repeat(w), BORDER);
   let name = shorten_end(&label(x), w.saturating_sub(8));
   let title = Rect { x: area.x + 1, width: area.width.saturating_sub(2), height: 1, ..area };
   f.render_widget(left(vec![heading(name)]), title);
   f.render_widget(right(hints(&[("esc", "close")])), title);
 
   // the margins of the list, labels as wide as `Newest inside` and a blank
-  let body = Rect { y: area.y + 1, height: area.height - 1, ..area }.inner(Margin::new(2, 0));
+  let body = Rect { y: area.y + 1, height: area.height - 1, ..area }.inner(Margin::new(1, 0));
   let fields = info.fields(x);
   let cols = if area.width >= 64 { 2 } else { 1 };
   let col = usize::from(body.width) / cols;
@@ -969,6 +969,21 @@ pub(crate) fn frame() -> Block<'static> {
     .border_type(BorderType::Rounded)
     .border_style(BORDER)
     .title_style(Style::new().fg(TEXT))
+}
+
+/// The screen: a line above and one below with the titles on them, blank sides, so the rows get
+/// the width; titles sit as on a box.
+fn rule() -> Block<'static> {
+  let (line, side) = ("─", " ");
+  frame().border_set(border::Set {
+    top_left: line,
+    top_right: line,
+    bottom_left: line,
+    bottom_right: line,
+    vertical_left: side,
+    vertical_right: side,
+    ..border::ROUNDED
+  })
 }
 
 /// A title on the left of a border: `╭─ text ──`.
@@ -1551,26 +1566,26 @@ mod tests {
     let mut a = app(&dir);
     let shown = screen(&mut a, 160);
     assert!(shown.contains("folder/"), "{shown}");
-    assert!(shown.contains("│   ITEMS  AGE     % SIZE ↓ NAME"), "{shown}");
-    assert!(shown.contains("│       –  now   0.0     0B link → folder/data"), "{shown}");
-    assert!(shown.contains("╭─ ") && shown.contains(" free of "), "{shown}");
-    assert!(shown.contains(&format!("dudl v{} ─╮", env!("CARGO_PKG_VERSION"))), "{shown}");
-    assert!(shown.contains(&format!("╰─ {} · ", tilde(&dir))), "{shown}");
-    assert!(shown.contains(" · 3 items ─") && shown.contains("─ ? | quit | delete | sort ─╯"));
+    assert!(shown.contains("     0B link → folder/data"), "{shown}");
+    assert!(shown.contains("   ITEMS  AGE     % SIZE ↓ NAME"), "{shown}");
+    assert!(shown.starts_with("── ") && shown.contains(" free of "), "{shown}");
+    assert!(shown.contains(&format!("dudl v{} ──", env!("CARGO_PKG_VERSION"))), "{shown}");
+    assert!(shown.contains(&format!("── {} · ", tilde(&dir))), "{shown}");
+    assert!(shown.contains(" · 3 items ─") && shown.contains("─ ? | quit | delete | sort ──"));
 
     // the version gives way first, then the free space, so the scan time stays whole
     let narrow = screen(&mut a, 20);
-    assert!(narrow.starts_with("╭─ scan 0.") && !narrow.contains("scan 0…"), "{narrow}");
+    assert!(narrow.starts_with("── scan 0.") && !narrow.contains("scan 0…"), "{narrow}");
 
     // a message takes the top; the path keeps its end
     a.msg = text("Deleted node_modules/, freed 1.5G");
     let shown = screen(&mut a, 20);
-    assert!(shown.starts_with("╭─ Deleted nod… ─"), "{shown}");
+    assert!(shown.starts_with("── Deleted nod… ─"), "{shown}");
     let low = hints(HINTS).iter().map(Span::width).sum::<usize>() + 9 + 10;
     let shown = screen(&mut a, low as u16);
     let tail: String = dir.to_string_lossy().chars().rev().take(9).collect();
     let tail: String = tail.chars().rev().collect();
-    assert!(shown.contains(&format!("╰─ …{tail} ─")), "{shown}");
+    assert!(shown.contains(&format!("── …{tail} ─")), "{shown}");
 
     // the help window: every key, Finder on macOS only
     press(&mut a, &[KeyCode::Char('?')]);
@@ -1609,10 +1624,10 @@ mod tests {
     set_mtime(&dir.join("fresh/b/c/file"), now - 3 * 86_400);
 
     let mut a = app(&dir);
-    // 4 cells of borders and margins, 26 of ITEMS AGE % SIZE, 30 kept for NAME
+    // 2 blank sides, 26 cells of ITEMS AGE % SIZE, 30 kept for NAME
     let cases = [
-      (60, "  ITEMS  AGE     % SIZE ↓ NAME", vec!["2", "5y"], vec!["3", "3d"]),
-      (59, "  ITEMS     % SIZE ↓ NAME", vec!["2"], vec!["3"]),
+      (58, "  ITEMS  AGE     % SIZE ↓ NAME", vec!["2", "5y"], vec!["3", "3d"]),
+      (57, "  ITEMS     % SIZE ↓ NAME", vec!["2"], vec!["3"]),
     ];
     for (width, head, old, fresh) in cases {
       let shown = screen(&mut a, width);
@@ -1623,7 +1638,7 @@ mod tests {
       // the first cells, then % and SIZE, then the name
       for (name, want) in [("old/", old), ("fresh/", fresh)] {
         let row = lines.iter().find(|x| x.contains(name)).unwrap();
-        let cells: Vec<_> = row.split_whitespace().skip(1).collect();
+        let cells: Vec<_> = row.split_whitespace().collect();
         assert_eq!((&cells[..want.len()], cells[want.len() + 2]), (&want[..], name), "{row}");
       }
 
@@ -1661,7 +1676,7 @@ mod tests {
     press(&mut a, &[KeyCode::Char('s'), KeyCode::Char('i')]);
     let shown = screen_of(&mut a, 80, 24);
     let folder = [
-      "├─ folder/ ─",
+      "── folder/ ─",
       &format!("{path} "),
       "· 1 item ",
       "Permissions   drwxr-xr-x",
@@ -1678,24 +1693,27 @@ mod tests {
     assert!(!screen(&mut a, 80).contains("Permissions"));
     press(&mut a, &[KeyCode::Char('d')]);
     let shown = screen_of(&mut a, 80, 14);
-    assert!(shown.contains("[ Yes ]") && shown.contains("├─ folder/"), "{shown}");
+    assert!(shown.contains("[ Yes ]") && shown.contains("── folder/"), "{shown}");
     press(&mut a, &[KeyCode::Char('n')]);
 
     // the keys still move, and the panel follows
     press(&mut a, &[KeyCode::Down]);
     let shown = screen_of(&mut a, 80, 24);
-    assert!(shown.contains("├─ link ─") && shown.contains("Permissions   l"), "{shown}");
+    assert!(shown.contains("── link ─") && shown.contains("Permissions   l"), "{shown}");
     assert!(shown.contains("/link → folder/file"), "{shown}");
 
     press(&mut a, &[KeyCode::Up, KeyCode::Right]);
     let shown = screen_of(&mut a, 80, 24);
     let size = format!("Size          {} ", fmt_size(meta.blocks() * 512));
-    for want in ["├─ file ─", &size, "Permissions   -rw-r-----", "2025-03-03 09:05"] {
+    for want in ["── file ─", &size, "Permissions   -rw-r-----", "2025-03-03 09:05"] {
       assert!(shown.contains(want), "{want}: {shown}");
     }
 
-    // the panel alone, without the bottom border's totals
-    let panel = &shown[shown.find("├─ file").unwrap()..shown.find("╰─").unwrap()];
+    // the panel alone, without the bottom line's totals
+    let rows: Vec<String> =
+      shown.chars().collect::<Vec<_>>().chunks(80).map(String::from_iter).collect();
+    let at = rows.iter().position(|x| x.starts_with("── file")).unwrap();
+    let panel = rows[at..rows.len() - 1].concat();
     assert!(!panel.contains("item") && !panel.contains("Newest") && !panel.contains(" → "));
 
     // Esc closes it and stays in the folder; `i` and its Cyrillic key turn it on and off
@@ -1714,7 +1732,7 @@ mod tests {
     }
 
     press(&mut a, &[KeyCode::Char('g'), KeyCode::Right, KeyCode::Char('i')]);
-    assert!(screen_of(&mut a, 80, 24).contains("├─ empty/ ─"));
+    assert!(screen_of(&mut a, 80, 24).contains("── empty/ ─"));
     fs::set_permissions(dir.join("empty"), fs::Permissions::from_mode(0o700)).unwrap();
     press(&mut a, &[KeyCode::Char('r')]);
     assert!(screen_of(&mut a, 80, 24).contains("Permissions   drwx------"));
