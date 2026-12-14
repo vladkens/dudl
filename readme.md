@@ -1,6 +1,6 @@
 <div align="center">
 
-# dudl
+<img src="docs/brand/header.png" alt="dudl" width="600" />
 
 **See what fills your disk and delete it, in a terminal**
 
