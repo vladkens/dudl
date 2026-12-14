@@ -427,17 +427,23 @@ impl Text {
 
   /// Line `i` in rows of `room` columns, `most` of them at most.
   fn wrap(&self, i: usize, room: usize, most: usize) -> Vec<Vec<Span<'static>>> {
-    let plain;
-    let line = match self.colored.get(i) {
-      Some(x) => x,
-      None => {
-        let max = most.saturating_add(1).saturating_mul(room);
-        plain = Line::from(text(clean(&self.src[self.lines[i].clone()], &mut 0, max)));
-        &plain
-      }
-    };
+    if let Some(line) = self.colored.get(i) {
+      return wrap(line, room, most);
+    }
 
-    wrap(line, room, most)
+    // a plain line cleaned only as far as the rows need, which a character wider than a row can
+    // make further; a row takes 2 columns at least, as in `wrap`
+    let mut max = most.saturating_add(1).saturating_mul(room.max(2));
+    loop {
+      let mut col = 0;
+      let line = Line::from(text(clean(&self.src[self.lines[i].clone()], &mut col, max)));
+      let rows = wrap(&line, room, most);
+      if rows.len() >= most || col < max {
+        return rows;
+      }
+
+      max = max.saturating_mul(2);
+    }
   }
 
   /// Colors the lines up to `end`, for at most `budget`.
@@ -572,7 +578,8 @@ fn wrap(line: &Line<'static>, room: usize, most: usize) -> Vec<Vec<Span<'static>
   let (mut rows, mut left) = (vec![vec![]], room);
   for g in line.spans.iter().flat_map(|x| x.styled_graphemes(x.style)) {
     let n = width(g.symbol);
-    if n > left {
+    // one wider than a whole row stays on its own, cut by the screen
+    if n > left && left < room {
       if rows.len() == most {
         break;
       }
@@ -581,7 +588,7 @@ fn wrap(line: &Line<'static>, room: usize, most: usize) -> Vec<Vec<Span<'static>
       left = room;
     }
 
-    left -= n;
+    left = left.saturating_sub(n);
     let row: &mut Vec<Span> = rows.last_mut().expect("a row");
     match row.last_mut() {
       Some(x) if x.style == g.style => x.content.to_mut().push_str(g.symbol),
@@ -723,6 +730,26 @@ mod tests {
       let want = [want, format!("│ 2 │ {row} │"), format!("│   │ {wide}  ")];
       assert!(want.iter().all(|x| all.contains(x)), "{name} {wide}: {all}");
     }
+  }
+
+  #[test]
+  fn wraps_a_character_wider_than_a_row() {
+    let wide = "\u{17d8}";
+    assert_eq!(width(wide), 3);
+    let rows = wrap(&Line::from(format!("a{wide}bc")), 2, usize::MAX);
+    let rows: Vec<String> =
+      rows.iter().map(|x| x.iter().map(|x| x.content.as_ref()).collect()).collect();
+    assert_eq!(rows, ["a", wide, "bc"]);
+
+    // a plain line has its text for every row on screen
+    let src = format!("{}ab\n", wide.repeat(4));
+    let v = View::new("a.txt".into(), src.len() as u64, src.clone().into());
+    let Body::Text(t) = &v.body else { panic!() };
+    assert_eq!(t.wrap(0, 2, 5).len(), 5);
+
+    // a terminal too narrow for any text
+    let mut v = View::new("a.txt".into(), src.len() as u64, src.into());
+    assert!(shown(&screen(&mut v, 8, 6)).contains("1 │"));
   }
 
   #[test]
