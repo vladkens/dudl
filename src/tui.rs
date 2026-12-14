@@ -46,6 +46,8 @@ const FOLDER: Color = Color::Blue;
 const DASH: &str = "–";
 /// As in macmon: help first, then the keys used most; the rest is in the help window.
 const HINTS: &[(&str, &str)] = &[("?", ""), ("q", "quit"), ("d", "delete"), ("s", "sort")];
+/// The delete dialog's buttons; the first is selected when it opens.
+const BUTTONS: [&str; 3] = ["Delete", "Trash", "No"];
 /// The help window: keys and what they do; `e` is left out off macOS.
 const KEYS: &[(&str, &str)] = &[
   ("↑↓ j k", "move"),
@@ -53,7 +55,7 @@ const KEYS: &[(&str, &str)] = &[
   ("g G", "first, last"),
   ("→ l", "open a folder or view a file"),
   ("← h", "back"),
-  ("d", "delete, after a confirmation"),
+  ("d", "delete or Trash, after a confirmation"),
   ("i", "info panel: owner, permissions, dates"),
   ("esc", "close the panel or a window"),
   ("e", "show in Finder"),
@@ -120,6 +122,7 @@ impl Sort {
 enum Action {
   None,
   Quit,
+  Trash,
   Delete,
   Reveal(PathBuf),
   Copy(PathBuf),
@@ -130,8 +133,8 @@ enum Action {
 struct Hits {
   heads: Vec<(Sort, Rect)>,
   rows: Rect,
-  yes: Rect,
-  no: Rect,
+  /// The dialog's buttons, as in `BUTTONS`.
+  buttons: [Rect; 3],
   /// The open help window.
   window: Rect,
 }
@@ -192,8 +195,8 @@ struct App {
   sort: Sort,
   /// The entry the delete dialog asks about.
   confirm: Option<usize>,
-  /// The dialog's Yes button is selected, not No.
-  yes: bool,
+  /// The dialog's selected button, in `BUTTONS`.
+  button: usize,
   msg: Span<'static>,
   /// Free and total bytes of the filesystem.
   disk: Option<(u64, u64)>,
@@ -213,8 +216,8 @@ struct App {
 impl App {
   fn new(root: PathBuf, scan: Arc<Scan>) -> Self {
     let disk = disk_space(&root);
-    let (confirm, yes, msg, started, took) =
-      (None, true, Span::default(), Some(Instant::now()), None);
+    let (confirm, button, msg, started, took) =
+      (None, 0, Span::default(), Some(Instant::now()), None);
     let (cur, sel, top, offset, page, sort, hits, info, help) =
       (0, NONE, true, 0, 10, Sort::Size, Hits::default(), None, false);
     Self {
@@ -227,7 +230,7 @@ impl App {
       page,
       sort,
       confirm,
-      yes,
+      button,
       msg,
       disk,
       started,
@@ -290,9 +293,12 @@ impl App {
     if self.confirm.is_some() {
       match code {
         KeyCode::Char('y') => return Action::Delete,
-        KeyCode::Enter if self.yes => return Action::Delete,
-        KeyCode::Char('n') | KeyCode::Esc | KeyCode::Enter => self.confirm = None,
-        KeyCode::Left | KeyCode::Right | KeyCode::Char('h' | 'l') => self.yes = !self.yes,
+        KeyCode::Enter => return self.press(self.button),
+        KeyCode::Char('n') | KeyCode::Esc => self.confirm = None,
+        KeyCode::Left | KeyCode::Char('h') => self.button = self.button.saturating_sub(1),
+        KeyCode::Right | KeyCode::Char('l') => {
+          self.button = (self.button + 1).min(BUTTONS.len() - 1)
+        }
         _ => {}
       }
 
@@ -358,15 +364,10 @@ impl App {
     }
 
     if self.confirm.is_some() {
-      if wheel == 0 && self.hits.yes.contains(at) {
-        return Action::Delete;
-      }
-
-      if wheel == 0 && self.hits.no.contains(at) {
-        self.confirm = None;
-      }
-
-      return Action::None;
+      return match self.hits.buttons.iter().position(|x| x.contains(at)) {
+        Some(i) if wheel == 0 => self.press(i),
+        _ => Action::None,
+      };
     }
 
     if self.help {
@@ -434,7 +435,19 @@ impl App {
 
   fn ask_delete(&mut self, tree: &Tree) {
     if tree.nodes.get(self.sel).is_some_and(|x| !x.other_fs) {
-      (self.confirm, self.yes) = (Some(self.sel), true);
+      (self.confirm, self.button) = (Some(self.sel), 0);
+    }
+  }
+
+  /// What button `i` of the dialog does: Delete, Trash or No.
+  fn press(&mut self, i: usize) -> Action {
+    match i {
+      0 => Action::Delete,
+      1 => Action::Trash,
+      _ => {
+        self.confirm = None;
+        Action::None
+      }
     }
   }
 
@@ -455,30 +468,56 @@ impl App {
     }
   }
 
-  fn delete(&mut self, id: usize) {
+  /// Moves entry `id` to the Trash, or deletes it for good.
+  fn delete(&mut self, id: usize, trash: bool) {
     let scan = self.scan.clone();
     let (path, name, is_dir) = {
       let tree = scan.tree();
       (tree.path(&self.root, id), label(&tree.nodes[id]), tree.nodes[id].is_dir)
     };
 
+    let fail = |e: io::Error| match trash {
+      true => warn(format!("Cannot move {name} to the Trash: {e}")),
+      false => warn(format!("Cannot delete {name}: {e}")),
+    };
+
     if is_dir && let Err(e) = scan::one_fs(&path) {
-      self.msg = warn(format!("Cannot delete {name}: {e}"));
+      self.msg = fail(e);
       return;
     }
 
     // without the lock, so the scan goes on while a big folder is removed; a symlink goes itself
-    let res = if is_dir { fs::remove_dir_all(&path) } else { fs::remove_file(&path) };
+    let res = match trash {
+      true => crate::trash::trash(&path).map(Some),
+      false => {
+        if is_dir { fs::remove_dir_all(&path) } else { fs::remove_file(&path) }.map(|()| None)
+      }
+    };
+
     let mut tree = scan.tree();
     match res {
-      Ok(()) => {
-        // less than the entry's size when a hard link to a file in it stays elsewhere
+      Ok(to) => {
         let (before, parent) = (tree.nodes[0].size, tree.nodes[id].parent);
         let at = tree.nodes[self.cur].kids.iter().position(|&x| x == id);
-        tree.detach(id);
+        self.msg = match to {
+          // one rename: the bytes stay on the disk, and in the tree when the Trash is in it
+          Some(to) => {
+            scan.moved(&mut tree, &self.root, id, &to);
+            if scan.busy() {
+              self.started.get_or_insert_with(Instant::now);
+            }
+
+            faint(format!("Moved {name} to {}", tilde(to.parent().unwrap_or(&to))))
+          }
+          // less than the entry's size when a hard link to a file in it stays elsewhere
+          None => {
+            tree.detach(id);
+            let freed = before.saturating_sub(tree.nodes[0].size);
+            faint(format!("Deleted {name}, freed {}", fmt_size(freed)))
+          }
+        };
+
         tree.retime(parent, path.parent().unwrap_or(&path));
-        let freed = before.saturating_sub(tree.nodes[0].size);
-        self.msg = faint(format!("Deleted {name}, freed {}", fmt_size(freed)));
 
         // the next entry takes its place, so the list stays where it was; sorted first, as the
         // bytes of a hard link can move to another entry
@@ -488,10 +527,10 @@ impl App {
         }
       }
       Err(e) => {
-        self.msg = warn(format!("Cannot delete {name}: {e}"));
+        self.msg = fail(e);
 
-        // a folder may be half deleted: scan what is left
-        if is_dir && scan.rescan(&mut tree, id, path).is_ok() {
+        // a folder may be half deleted: scan what is left; a failed rename moved nothing
+        if is_dir && !trash && scan.rescan(&mut tree, id, path).is_ok() {
           self.started.get_or_insert_with(Instant::now);
         }
       }
@@ -637,7 +676,7 @@ impl App {
 
     // windows over the list and the panel
     if let Some(id) = self.confirm {
-      (self.hits.yes, self.hits.no) = draw_confirm(f, &tree, &self.root, id, self.yes);
+      self.hits.buttons = draw_confirm(f, &tree, &self.root, id, self.button);
     }
 
     if self.help {
@@ -808,27 +847,26 @@ fn draw_help(f: &mut Frame) -> Rect {
   area
 }
 
-/// The dialog before a delete, as macmon's popups: the entry, its path and size, Yes and No
-/// buttons. Returns where the buttons are.
-fn draw_confirm(f: &mut Frame, tree: &Tree, root: &Path, id: usize, yes: bool) -> (Rect, Rect) {
+/// The dialog before a delete, as macmon's popups: the entry, its path and size, what the
+/// selected button does, the buttons. Returns where the buttons are.
+fn draw_confirm(f: &mut Frame, tree: &Tree, root: &Path, id: usize, button: usize) -> [Rect; 3] {
   let x = &tree.nodes[id];
   let size = fmt_size(x.size);
   let w = 60.min(f.area().width.saturating_sub(4));
   let room = usize::from(w).saturating_sub(6);
+  let does = ["This cannot be undone", "The Trash can give it back", "Nothing changes"];
   let what = match x.is_dir {
-    true => {
-      format!("{} {} inside, this cannot be undone", fmt_count(x.items), plural(x.items, "item"))
-    }
-    false => "This cannot be undone".into(),
+    true => format!("{} {} inside. {}", fmt_count(x.items), plural(x.items, "item"), does[button]),
+    false => does[button].into(),
   };
 
   let lines =
     vec![Line::from(text(shorten(&tilde(&tree.path(root, id)), room))), Line::from(dim(what))];
 
-  // `─ Delete ` and `? ` on the left, ` size ─` on the right, a dash between, the corners
+  // `─ Remove ` and `? ` on the left, ` size ─` on the right, a dash between, the corners
   let name = shorten_end(&label(x), usize::from(w).saturating_sub(16 + size.len()));
   let block = frame()
-    .title(left(vec![heading(format!("Delete {name}?"))]))
+    .title(left(vec![heading(format!("Remove {name}?"))]))
     .title(right(vec![text(size)]))
     .padding(Padding::new(2, 2, 1, 1));
   let area = centered(f.area(), w, 8.min(f.area().height));
@@ -837,15 +875,17 @@ fn draw_confirm(f: &mut Frame, tree: &Tree, root: &Path, id: usize, yes: bool) -
   f.render_widget(block, area);
   f.render_widget(Paragraph::new(lines), inner);
 
-  // centred below a blank row; the selected button a gray bar, the others with dim brackets and
-  // their letter a key
+  // centred below a blank row, 3 apart; the selected button a gray bar, the others with dim
+  // brackets, No's letter a key
   let y = inner.y + 3;
-  let mut at = inner.x + inner.width.saturating_sub(16) / 2;
-  let mut rects = [Rect::default(); 2];
-  for (i, (label, on)) in [("Yes", yes), ("No", !yes)].into_iter().enumerate() {
-    let line = match on {
-      true => Line::from(Span::styled(format!("[ {label} ]"), SELECTED)),
-      false => Line::from(vec![dim("[ "), key(&label[..1]), faint(&label[1..]), dim(" ]")]),
+  let wide = BUTTONS.iter().map(|x| x.len() as u16 + 7).sum::<u16>() - 3;
+  let mut at = inner.x + inner.width.saturating_sub(wide) / 2;
+  let mut rects = [Rect::default(); 3];
+  for (i, label) in BUTTONS.into_iter().enumerate() {
+    let line = match i {
+      _ if i == button => Line::from(Span::styled(format!("[ {label} ]"), SELECTED)),
+      2 => Line::from(vec![dim("[ "), key(&label[..1]), faint(&label[1..]), dim(" ]")]),
+      _ => Line::from(vec![dim("[ "), faint(label), dim(" ]")]),
     };
 
     rects[i] = Rect::new(at, y, label.len() as u16 + 4, 1).intersection(inner);
@@ -853,7 +893,7 @@ fn draw_confirm(f: &mut Frame, tree: &Tree, root: &Path, id: usize, yes: bool) -
     at += label.len() as u16 + 7;
   }
 
-  (rects[0], rects[1])
+  rects
 }
 
 pub fn run(root: PathBuf) -> Res<()> {
@@ -883,11 +923,12 @@ pub fn run(root: PathBuf) -> Res<()> {
       match action {
         Action::None => {}
         Action::Quit => return Ok(()),
-        Action::Delete => {
+        Action::Trash | Action::Delete => {
           let Some(id) = app.confirm.take() else { continue };
-          app.msg = faint("Deleting…");
+          let trash = action == Action::Trash;
+          app.msg = faint(if trash { "Moving to the Trash…" } else { "Deleting…" });
           term.draw(|f| app.draw(f))?;
-          app.delete(id);
+          app.delete(id, trash);
         }
         Action::Reveal(path) => reveal(&path),
         Action::Copy(path) => copy(&path.to_string_lossy()),
@@ -1331,6 +1372,17 @@ mod tests {
     term.backend().buffer().content.iter().map(|x| x.symbol()).collect()
   }
 
+  /// The color of the cell `at` cells into the first place `text` shows.
+  fn color_of(app: &mut App, text: &str, at: usize) -> Color {
+    let mut term = Terminal::new(TestBackend::new(160, 12)).unwrap();
+    term.draw(|f| app.draw(f)).unwrap();
+    let cells = &term.backend().buffer().content;
+    let want: Vec<String> = text.chars().map(String::from).collect();
+    let mut runs = cells.windows(want.len());
+    let i = runs.position(|x| x.iter().zip(&want).all(|(x, w)| x.symbol() == w)).unwrap();
+    cells[i + at].fg
+  }
+
   #[test]
   fn opens_folders_and_goes_back() {
     let dir = tmp("nav");
@@ -1403,13 +1455,24 @@ mod tests {
     let before = a.scan.tree().nodes[0].size;
     press(&mut a, &[KeyCode::Char('d'), KeyCode::Char('n')]);
     assert!(a.confirm.is_none());
-    assert_eq!(press(&mut a, &[KeyCode::Char('d'), KeyCode::Right, KeyCode::Enter]), Action::None);
+    press(&mut a, &[KeyCode::Char('d'), KeyCode::Esc]);
+    assert!(a.confirm.is_none());
+
+    // the buttons: Delete, Trash, No; the arrows stop at the ends
+    let right = KeyCode::Right;
+    assert_eq!(
+      press(&mut a, &[KeyCode::Char('d'), right, right, right, KeyCode::Enter]),
+      Action::None
+    );
     assert!(a.confirm.is_none());
     assert!(dir.join("junk").exists());
 
+    press(&mut a, &[KeyCode::Char('d'), right, KeyCode::Char('h'), KeyCode::Char('h')]);
+    assert_eq!((a.button, press(&mut a, &[KeyCode::Enter])), (0, Action::Delete));
+    a.confirm = None;
     assert_eq!(press(&mut a, &[KeyCode::Char('d'), KeyCode::Char('y')]), Action::Delete);
     let id = a.confirm.take().unwrap();
-    a.delete(id);
+    a.delete(id, false);
     assert!(!dir.join("junk").exists());
     assert_eq!(names(&mut a), ["keep"]);
 
@@ -1426,6 +1489,32 @@ mod tests {
   }
 
   #[test]
+  fn moves_to_the_trash_one_arrow_away() {
+    let dir = tmp("totrash");
+    let name = format!("dudl-test-{}", std::process::id());
+    fs::write(dir.join(&name), vec![1; 100_000]).unwrap();
+    fs::write(dir.join("keep"), b"x").unwrap();
+
+    // the Trash is one arrow away from Delete
+    let mut a = app(&dir);
+    let before = a.scan.tree().nodes[0].size;
+    let keys = [KeyCode::Char('d'), KeyCode::Char('l'), KeyCode::Enter];
+    assert_eq!(press(&mut a, &keys), Action::Trash);
+    let id = a.confirm.take().unwrap();
+    a.delete(id, true);
+    assert!(!dir.join(&name).exists());
+    assert_eq!(names(&mut a), ["keep"]);
+    assert!(a.scan.tree().nodes[0].size + 100_000 <= before);
+
+    // the message says where it went
+    let to = a.msg.content.strip_prefix(&format!("Moved {name} to ")).unwrap();
+    let to = PathBuf::from(to.replacen('~', &std::env::var("HOME").unwrap(), 1)).join(&name);
+    assert_eq!(fs::metadata(&to).unwrap().len(), 100_000);
+    crate::trash::tests::untrash(&to);
+    fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
   fn keeps_the_place_in_the_list_after_a_delete() {
     let dir = tmp("place");
     for (name, size) in [("a", 400_000), ("b", 300_000), ("c", 200_000), ("d", 100_000)] {
@@ -1437,7 +1526,7 @@ mod tests {
       press(a, keys);
       assert_eq!(press(a, &[KeyCode::Char('d'), KeyCode::Char('y')]), Action::Delete);
       let id = a.confirm.take().unwrap();
-      a.delete(id);
+      a.delete(id, false);
       let names = names(a);
       (names.clone(), names[a.pos(&a.scan.tree())].clone())
     };
@@ -1468,7 +1557,7 @@ mod tests {
     let before = a.scan.tree().nodes[0].size;
     press(&mut a, &[KeyCode::Right, KeyCode::Down, KeyCode::Char('d'), KeyCode::Enter]);
     let id = a.confirm.take().unwrap();
-    a.delete(id);
+    a.delete(id, false);
     assert_eq!(names(&mut a), ["kept"]);
     assert!(dir.join("sub/kept/data").exists());
 
@@ -1509,13 +1598,16 @@ mod tests {
 
     press(&mut a, &[KeyCode::Char('d')]);
     screen(&mut a, 80);
-    let no = a.hits.no.as_position();
-    assert_eq!(click(&mut a, left, no), Action::None);
+    let at = a.hits.buttons.map(|x| x.as_position());
+    assert_eq!(click(&mut a, wheel, at[1]), Action::None);
+    assert_eq!(click(&mut a, left, at[2]), Action::None);
     assert!(a.confirm.is_none());
-    press(&mut a, &[KeyCode::Char('d')]);
-    screen(&mut a, 80);
-    let yes = a.hits.yes.as_position();
-    assert_eq!(click(&mut a, left, yes), Action::Delete);
+    for (i, want) in [(0, Action::Delete), (1, Action::Trash)] {
+      press(&mut a, &[KeyCode::Char('d')]);
+      screen(&mut a, 80);
+      assert_eq!(click(&mut a, left, at[i]), want);
+    }
+
     fs::remove_dir_all(&dir).unwrap();
   }
 
@@ -1601,11 +1693,15 @@ mod tests {
     click(&mut a, MouseEventKind::Down(MouseButton::Left), Position::new(0, 0));
     assert!(!a.help);
 
+    // what the selected button does; only No has a key letter, Delete's key is `y`
     press(&mut a, &[KeyCode::Char('d')]);
     let shown = screen(&mut a, 160);
-    assert!(shown.contains("─ Delete folder/? ─"), "{shown}");
-    assert!(shown.contains("1 item inside, this cannot be undone"), "{shown}");
-    assert!(shown.contains("[ Yes ]   [ No ]"), "{shown}");
+    assert!(shown.contains("─ Remove folder/? ─"), "{shown}");
+    assert!(shown.contains("1 item inside. This cannot be undone"), "{shown}");
+    assert!(shown.contains("[ Delete ]   [ Trash ]   [ No ]"), "{shown}");
+    press(&mut a, &[KeyCode::Right]);
+    assert!(screen(&mut a, 160).contains("1 item inside. The Trash can give it back"));
+    assert_eq!((color_of(&mut a, "[ No ]", 2), color_of(&mut a, "[ Delete ]", 2)), (KEY, TEXT));
     fs::remove_dir_all(&dir).unwrap();
   }
 
@@ -1693,7 +1789,7 @@ mod tests {
     assert!(!screen(&mut a, 80).contains("Permissions"));
     press(&mut a, &[KeyCode::Char('d')]);
     let shown = screen_of(&mut a, 80, 14);
-    assert!(shown.contains("[ Yes ]") && shown.contains("── folder/"), "{shown}");
+    assert!(shown.contains("[ Delete ]") && shown.contains("── folder/"), "{shown}");
     press(&mut a, &[KeyCode::Char('n')]);
 
     // the keys still move, and the panel follows

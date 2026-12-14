@@ -2,7 +2,7 @@
 
 **Disk usage, deep look: find what takes space and delete it.**
 
-dudl scans a folder on macOS or Linux, lists what is inside by size while the scan goes on, and deletes what you pick after a confirmation. Work in progress.
+dudl scans a folder on macOS or Linux, lists what is inside by size while the scan goes on, and deletes what you pick, or moves it to the Trash, after a confirmation. Work in progress.
 
 ## Install
 
@@ -24,7 +24,8 @@ Scans PATH (the current folder by default) without leaving its filesystem and li
 
 - `↑↓` or `j` `k` move, `g` `G` jump to the first or last entry
 - `→` `l` open a folder or view a file, `←` `h` go back
-- `d` delete after a confirmation, `c` copy the path, `e` show in Finder on macOS
+- `d` delete for good or move to the Trash, after a confirmation
+- `c` copy the path, `e` show in Finder on macOS
 - `i` an info panel under the list that follows the selection: owner, permissions, dates; `Esc` closes it, the help and the delete dialog
 - `s` sort by size, name or item count, `r` rescan the folder, `q` quit, `?` all keys
 - mouse: click a header to sort, a row to select, the selected folder to open
@@ -33,7 +34,7 @@ Each row shows the items inside (a dash for a file), the age, the share of the f
 
 A file opens in a viewer: code colored in the terminal's own colors with long lines wrapped, a binary file as a hex dump, a big file by its first megabyte. `←` `h` or `Esc` close it.
 
-Sizes are allocated space, as `du` counts it: a hard-linked file counts once, a symlink shows where it points and is not followed. A folder with another filesystem mounted inside is not deleted. On Linux the path is copied through the terminal (OSC 52), over ssh too. On macOS, give the terminal Full Disk Access to read every folder.
+Sizes are allocated space, as `du` counts it: a hard-linked file counts once, a symlink shows where it points and is not followed. A folder with another filesystem mounted inside is not removed. On Linux the path is copied through the terminal (OSC 52), over ssh too, and the Trash is the one desktops use (`~/.local/share/Trash`, or `.Trash-UID` at the top of another filesystem), which nothing empties on a server. On macOS, give the terminal Full Disk Access to read every folder.
 
 ## Build
 

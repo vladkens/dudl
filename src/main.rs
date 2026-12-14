@@ -3,6 +3,7 @@
 //! and starts the UI.
 
 mod scan;
+mod trash;
 mod tui;
 mod view;
 
@@ -17,7 +18,7 @@ Scans PATH (the current folder by default) without leaving its filesystem
 and lists what is inside, biggest first.
 
 Keys:
-  ↑↓ j k     move              d       delete, after a confirmation
+  ↑↓ j k     move              d       delete or Trash, after a confirmation
   → l        open, view file   e       show in Finder (macOS)
   ← h        back              c       copy the path
   g G        first, last       s       sort by size, name, items
