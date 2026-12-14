@@ -973,7 +973,7 @@ pub(crate) fn frame() -> Block<'static> {
 
 /// The screen: a line above and one below with the titles on them, blank sides, so the rows get
 /// the width; titles sit as on a box.
-fn rule() -> Block<'static> {
+pub(crate) fn rule() -> Block<'static> {
   let (line, side) = ("─", " ");
   frame().border_set(border::Set {
     top_left: line,
