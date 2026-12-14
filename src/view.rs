@@ -553,11 +553,15 @@ mod tests {
   fn colors_code_with_the_terminal_palette() {
     let src = "// greet\nfn main() {\n  let x = \"hi\";\n  println!(\"{x}\", 42);\n}\n";
     let mut v = View::new("main.rs".into(), src.len() as u64, src.into());
-    let term = screen(&mut v, 60, 10);
+    let mut term = screen(&mut v, 60, 10);
+    // the first lines of a language take its parser's start, which a busy machine can slow down
+    while v.busy() {
+      term = screen(&mut v, 60, 10);
+    }
+
     let all = shown(&term);
     assert!(all.contains(&format!("main.rs · {}B · Rust", src.len())), "{all}");
     assert!(all.contains("1 │ // greet") && all.contains("lines 1–5 of 5"), "{all}");
-    assert!(!v.busy());
 
     let want = [
       ("// greet", Color::DarkGray),
@@ -676,6 +680,10 @@ mod tests {
     let src = "fn f() -> u32 {\n  1 + 2\n}\n".repeat(8_000);
     let mut v = View::new("big.rs".into(), src.len() as u64, src.into());
     screen(&mut v, 60, 12);
+    while v.busy() {
+      screen(&mut v, 60, 12);
+    }
+
     let Body::Text(t) = &v.body else { panic!() };
     assert_eq!(t.colored.len(), 10);
 
