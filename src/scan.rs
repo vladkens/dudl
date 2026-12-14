@@ -231,8 +231,8 @@ impl Scan {
   }
 
   /// Puts entry `id`, moved on disk to `to`, at its new place, so the totals keep it: into a
-  /// listed folder, or with the folder the move made. A folder on the way still to list is listed
-  /// again, as its listing may have read it before the move; out of `root`, it leaves the tree.
+  /// listed folder, or with the folder the move made; a moved folder is listed again. A folder on
+  /// the way still to list is listed again, as its listing may have read it before the move.
   pub fn moved(self: &Arc<Self>, tree: &mut Tree, root: &Path, id: usize, to: &Path) {
     let Some((name, dir)) = to.file_name().zip(to.parent()) else { return tree.detach(id) };
     let Ok(rel) = dir.strip_prefix(root) else { return tree.detach(id) };
@@ -262,8 +262,8 @@ impl Scan {
     tree.reparent(id, at, name.to_os_string());
     tree.retime(at, dir);
 
-    // listings still to come inside a moved folder would look for its old path
-    if tree.nodes[id].is_dir && self.busy() {
+    // listings inside a moved folder still to run, or that ran since the move, look at its old path
+    if tree.nodes[id].is_dir {
       _ = self.rescan(tree, id, to.to_path_buf());
     }
   }
@@ -864,6 +864,25 @@ pub(crate) mod tests {
     assert_eq!(tree.nodes[trash].size, blocks(&dir.join("trash")) + blocks(&dir.join("trash/a 2")));
     drop(tree);
     assert_eq!(total(), before);
+
+    // a moved folder is listed again: a listing at its old path came to nothing
+    fs::create_dir_all(dir.join("m/sub")).unwrap();
+    fs::write(dir.join("m/sub/f"), vec![1; 100_000]).unwrap();
+    _ = sc.rescan(&mut sc.tree(), 0, dir.clone());
+    wait(&sc);
+    let before = total();
+
+    fs::rename(dir.join("m"), dir.join("trash/m")).unwrap();
+    let mut tree = sc.tree();
+    let m = kid(&tree, 0, "m");
+    let sub = kid(&tree, m, "sub");
+    tree.clear(sub);
+    tree.nodes[sub].err = true;
+    sc.moved(&mut tree, &dir, m, &dir.join("trash/m"));
+    drop(tree);
+    wait(&sc);
+    assert_eq!(total(), before);
+    fs::remove_dir_all(dir.join("trash/m")).unwrap();
 
     // a listing after the move found it already; a folder still to list is listed again
     for (name, listed) in [("x", true), ("y", false)] {
