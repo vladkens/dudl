@@ -12,11 +12,9 @@
 
 dudl (disk usage, deep look) lists what fills a folder by size while the scan is still running, so you can open, look into and delete the biggest things at once. It runs on macOS and Linux, servers over ssh too, like ncdu or gdu.
 
-```sh
-brew install vladkens/tap/dudl
-dudl        # the current folder, biggest first
-dudl ~      # your home folder
-```
+<div align="center">
+  <img src="https://github.com/vladkens/dudl/blob/assets/dudl-v0.1.webp?raw=true" alt="dudl in a terminal: open folders, delete a cache, view a file, sort" />
+</div>
 
 ## 🌟 Features
 
@@ -34,6 +32,8 @@ Requires macOS on Apple silicon, or Linux on x86-64 or arm64.
 
 ## 📥 Installation
 
+Install with [Homebrew](https://brew.sh/):
+
 ```sh
 brew install vladkens/tap/dudl
 ```
@@ -46,7 +46,15 @@ curl -fsSL https://raw.githubusercontent.com/vladkens/dudl/main/scripts/install.
 
 The script checks the download's SHA-256 and puts `dudl` into `/usr/local/bin` if you may write there, else into `~/.local/bin`, without sudo. `DUDL_VERSION=v0.1.0` or `DUDL_INSTALL_DIR=DIR` before `sh` picks another release or folder; `DUDL_VERSION=dev` takes the build of main.
 
-Or from the sources: `git clone https://github.com/vladkens/dudl && cd dudl && make build`.
+<details>
+<summary>Build from the sources</summary>
+
+```sh
+git clone https://github.com/vladkens/dudl && cd dudl
+make build   # target/release/dudl
+```
+
+</details>
 
 ## 🚀 Usage
 
