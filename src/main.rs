@@ -4,6 +4,7 @@
 
 mod scan;
 mod tui;
+mod view;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -17,7 +18,7 @@ and lists what is inside, biggest first.
 
 Keys:
   ↑↓ j k     move              d       delete, after a confirmation
-  → l Enter  open folder       e       show in Finder (macOS)
+  → l Enter  open, view file   e       show in Finder (macOS)
   ← h Bksp   back              c       copy the path
   g G        first, last       s       sort by size, name, items
   i          info panel        r       rescan this folder

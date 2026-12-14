@@ -27,14 +27,15 @@ use ratatui::widgets::{
 };
 
 use crate::scan::{self, NONE, Node, Scan, Tree};
+use crate::view::View;
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
 // the colors of macmon: the terminal's own palette, so dudl follows its theme
-const BORDER: Color = Color::DarkGray;
+pub(crate) const BORDER: Color = Color::DarkGray;
 /// Secondary text: totals, separators, zeros.
 const DIM: Color = Color::DarkGray;
-const TEXT: Color = Color::Reset;
+pub(crate) const TEXT: Color = Color::Reset;
 /// The key in a hint or a button; no value uses cyan.
 const KEY: Color = Color::Cyan;
 /// The selected row or button: one gray bar in the text color, faint and colored text included.
@@ -49,7 +50,7 @@ const KEYS: &[(&str, &str)] = &[
   ("↑↓ j k", "move"),
   ("PgUp PgDn", "move a page"),
   ("g G", "first, last"),
-  ("→ l Enter", "open a folder"),
+  ("→ l Enter", "open a folder or view a file"),
   ("← h Bksp", "back"),
   ("d", "delete, after a confirmation"),
   ("i", "info panel: owner, permissions, dates"),
@@ -205,6 +206,8 @@ struct App {
   info: Option<Info>,
   /// The help window is open.
   help: bool,
+  /// The file open in the viewer, over the list.
+  view: Option<View>,
 }
 
 impl App {
@@ -232,6 +235,7 @@ impl App {
       hits,
       info,
       help,
+      view: None,
     }
   }
 
@@ -268,6 +272,19 @@ impl App {
       KeyCode::Char(c) => KeyCode::Char(latin(c)),
       x => x,
     };
+
+    if let Some(view) = &mut self.view {
+      let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+      if code == KeyCode::Char('q') || code == KeyCode::Char('c') && ctrl {
+        return Action::Quit;
+      }
+
+      if view.handle_key(code) {
+        self.view = None;
+      }
+
+      return Action::None;
+    }
 
     if self.confirm.is_some() {
       match code {
@@ -326,8 +343,8 @@ impl App {
   }
 
   /// A click on a header sorts by it, on a row selects it, on the selected row opens it; the
-  /// wheel moves the selection; in the dialog a click presses a button, outside the help window it
-  /// closes it.
+  /// wheel moves the selection, or scrolls the viewer; in the dialog a click presses a button,
+  /// outside the help window it closes it.
   fn handle_mouse(&mut self, m: MouseEvent) -> Action {
     let at = Position::new(m.column, m.row);
     let wheel = match m.kind {
@@ -336,6 +353,11 @@ impl App {
       MouseEventKind::Down(MouseButton::Left) => 0,
       _ => return Action::None,
     };
+
+    if let Some(view) = &mut self.view {
+      view.scroll(wheel);
+      return Action::None;
+    }
 
     if self.confirm.is_some() {
       if wheel == 0 && self.hits.yes.contains(at) {
@@ -379,9 +401,15 @@ impl App {
     Action::None
   }
 
+  /// Opens the selected folder in the list, or a file in the viewer.
   fn open(&mut self, tree: &mut Tree) {
     let Some(x) = tree.nodes.get(self.sel) else { return };
     if !x.is_dir {
+      match View::open(&tree.path(&self.root, self.sel)) {
+        Ok(view) => self.view = Some(view),
+        Err(e) => self.msg = warn(format!("Cannot open {}: {e}", label(x))),
+      }
+
       return;
     }
 
@@ -485,6 +513,11 @@ impl App {
     let busy = scan.busy();
     if !busy && let Some(started) = self.started.take() {
       (self.disk, self.took) = (disk_space(&self.root), Some(started.elapsed()));
+    }
+
+    if let Some(view) = &mut self.view {
+      view.draw(f);
+      return;
     }
 
     let area = f.area();
@@ -833,7 +866,13 @@ pub fn run(root: PathBuf) -> Res<()> {
     let mut app = App::new(root, scan);
     loop {
       term.draw(|f| app.draw(f))?;
-      let wait = if app.started.is_some() { 100 } else { 60_000 };
+      // short while the viewer colors what a jump brought on screen
+      let wait = match () {
+        _ if app.view.as_ref().is_some_and(View::busy) => 1,
+        _ if app.started.is_some() => 100,
+        _ => 60_000,
+      };
+
       if !event::poll(Duration::from_millis(wait))? {
         continue;
       }
@@ -928,7 +967,7 @@ impl Drop for Mouse {
 // MARK: Helpers
 
 /// A rounded box with titles in the default text color.
-fn frame() -> Block<'static> {
+pub(crate) fn frame() -> Block<'static> {
   Block::bordered()
     .border_type(BorderType::Rounded)
     .border_style(BORDER)
@@ -936,7 +975,7 @@ fn frame() -> Block<'static> {
 }
 
 /// A title on the left of a border: `╭─ text ──`.
-fn left(spans: Vec<Span<'static>>) -> Line<'static> {
+pub(crate) fn left(spans: Vec<Span<'static>>) -> Line<'static> {
   let mut line = vec![Span::styled("─ ", BORDER)];
   line.extend(spans);
   line.push(" ".into());
@@ -944,7 +983,7 @@ fn left(spans: Vec<Span<'static>>) -> Line<'static> {
 }
 
 /// A title on the right of a border: `── text ─╮`.
-fn right(spans: Vec<Span<'static>>) -> Line<'static> {
+pub(crate) fn right(spans: Vec<Span<'static>>) -> Line<'static> {
   let mut line = vec![Span::raw(" ")];
   line.extend(spans);
   line.push(Span::styled(" ─", BORDER));
@@ -960,7 +999,7 @@ fn centered(area: Rect, w: u16, h: u16) -> Rect {
 
 /// Key hints joined by a dim `|`: a letter key is lit inside its label (`quit`), other keys go
 /// before it, a key without a label stands alone (`?`).
-fn hints(items: &[(&'static str, &'static str)]) -> Vec<Span<'static>> {
+pub(crate) fn hints(items: &[(&'static str, &'static str)]) -> Vec<Span<'static>> {
   let mut spans = vec![];
   for (i, &(k, label)) in items.iter().enumerate() {
     if i > 0 {
@@ -981,16 +1020,16 @@ fn hints(items: &[(&'static str, &'static str)]) -> Vec<Span<'static>> {
 
 // MARK: Theme
 
-fn text(x: impl Into<Cow<'static, str>>) -> Span<'static> {
+pub(crate) fn text(x: impl Into<Cow<'static, str>>) -> Span<'static> {
   Span::styled(x, TEXT)
 }
 
-fn dim(x: impl Into<Cow<'static, str>>) -> Span<'static> {
+pub(crate) fn dim(x: impl Into<Cow<'static, str>>) -> Span<'static> {
   Span::styled(x, DIM)
 }
 
 /// The text color made faint, which reads the same in light and dark themes: labels, status.
-fn faint(x: impl Into<Cow<'static, str>>) -> Span<'static> {
+pub(crate) fn faint(x: impl Into<Cow<'static, str>>) -> Span<'static> {
   Span::styled(x, Style::new().fg(TEXT).add_modifier(Modifier::DIM))
 }
 
@@ -1051,7 +1090,7 @@ fn caseless(x: &Node) -> impl Iterator<Item = u8> + '_ {
 }
 
 /// The end of `text` in at most `room` chars: the end of a path matters more than its start.
-fn shorten(text: &str, room: usize) -> String {
+pub(crate) fn shorten(text: &str, room: usize) -> String {
   let n = text.chars().count();
   if n <= room {
     return text.into();
@@ -1122,7 +1161,7 @@ fn label(x: &Node) -> String {
   if x.is_dir { format!("{name}/") } else { name.into_owned() }
 }
 
-fn tilde(path: &Path) -> String {
+pub(crate) fn tilde(path: &Path) -> String {
   let home = std::env::var_os("HOME").map(PathBuf::from);
   match home.as_deref().and_then(|x| path.strip_prefix(x).ok()) {
     Some(rest) if rest.as_os_str().is_empty() => "~".into(),
@@ -1137,7 +1176,7 @@ fn plural(n: u64, word: &str) -> String {
 
 /// Bytes in the most readable unit, as macmon: `512B`, `64K`, `286M`, `1.5G`, `128G`, `2.0T`. The
 /// unit follows the rounded value, so 1023.9 MiB reads `1.0G`.
-fn fmt_size(bytes: u64) -> String {
+pub(crate) fn fmt_size(bytes: u64) -> String {
   const UNITS: [&str; 5] = ["K", "M", "G", "T", "P"];
   if bytes < 1024 {
     return format!("{bytes}B");
@@ -1291,8 +1330,21 @@ mod tests {
     assert_eq!(names(&mut a), ["big", "small"]);
     let big = a.sel;
 
-    press(&mut a, &[KeyCode::Down, KeyCode::Enter]);
-    assert_eq!(a.cur, 0, "a file does not open");
+    // a file opens in the viewer over the list, and back is at the same place
+    press(&mut a, &[KeyCode::Down, KeyCode::Right]);
+    let small = a.sel;
+    assert!(a.view.is_some() && a.cur == 0);
+    assert!(screen(&mut a, 80).contains("small · 1B · Plain Text"));
+    assert_eq!(press(&mut a, &[KeyCode::Char('j'), KeyCode::Char('р')]), Action::None);
+    assert_eq!((a.view.is_none(), a.cur, a.sel), (true, 0, small));
+
+    // q quits from the viewer too, Esc closes it
+    press(&mut a, &[KeyCode::Right]);
+    let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert_eq!(a.handle_key(ctrl_c), Action::Quit);
+    assert_eq!(press(&mut a, &[KeyCode::Char('q')]), Action::Quit);
+    press(&mut a, &[KeyCode::Esc]);
+    assert!(a.view.is_none());
 
     press(&mut a, &[KeyCode::Up, KeyCode::Enter]);
     assert_eq!(a.cur, big);
