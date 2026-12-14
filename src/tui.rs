@@ -274,7 +274,8 @@ impl App {
     };
 
     if let Some(view) = &mut self.view {
-      if code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+      let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+      if code == KeyCode::Char('q') || code == KeyCode::Char('c') && ctrl {
         return Action::Quit;
       }
 
@@ -1322,17 +1323,20 @@ mod tests {
     let big = a.sel;
 
     // a file opens in the viewer over the list, and back is at the same place
-    press(&mut a, &[KeyCode::Down, KeyCode::Enter]);
+    press(&mut a, &[KeyCode::Down, KeyCode::Right]);
     let small = a.sel;
     assert!(a.view.is_some() && a.cur == 0);
     assert!(screen(&mut a, 80).contains("small · 1B · Plain Text"));
     assert_eq!(press(&mut a, &[KeyCode::Char('j'), KeyCode::Char('р')]), Action::None);
     assert_eq!((a.view.is_none(), a.cur, a.sel), (true, 0, small));
 
-    press(&mut a, &[KeyCode::Enter]);
+    // q quits from the viewer too, Esc closes it
+    press(&mut a, &[KeyCode::Right]);
     let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
     assert_eq!(a.handle_key(ctrl_c), Action::Quit);
+    assert_eq!(press(&mut a, &[KeyCode::Char('q')]), Action::Quit);
     press(&mut a, &[KeyCode::Esc]);
+    assert!(a.view.is_none());
 
     press(&mut a, &[KeyCode::Up, KeyCode::Enter]);
     assert_eq!(a.cur, big);

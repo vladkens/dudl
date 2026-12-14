@@ -179,13 +179,13 @@ impl View {
   pub fn handle_key(&mut self, code: KeyCode) -> bool {
     let page = self.page.max(1) as isize;
     match code {
-      KeyCode::Esc | KeyCode::Left | KeyCode::Backspace | KeyCode::Char('h' | 'q') => return true,
+      KeyCode::Esc | KeyCode::Left | KeyCode::Char('h') => return true,
       KeyCode::Up | KeyCode::Char('k') => self.scroll(-1),
       KeyCode::Down | KeyCode::Char('j') => self.scroll(1),
       KeyCode::PageUp => self.scroll(-page),
-      KeyCode::PageDown | KeyCode::Char(' ') => self.scroll(page),
-      KeyCode::Home | KeyCode::Char('g') => (self.top, self.sub) = (0, 0),
-      KeyCode::End | KeyCode::Char('G') => (self.top, self.sub) = self.last(),
+      KeyCode::PageDown => self.scroll(page),
+      KeyCode::Char('g') => (self.top, self.sub) = (0, 0),
+      KeyCode::Char('G') => (self.top, self.sub) = self.last(),
       _ => {}
     }
 
@@ -319,7 +319,7 @@ impl View {
     let mut block = block
       .title(left(vec![text(path), dim(info)]))
       .title_bottom(left(vec![faint(at)]))
-      .title_bottom(right(hints(&[("esc", "back")])));
+      .title_bottom(right(hints(&[("esc", "close")])));
     if !version.is_empty() {
       block = block.title(right(vec![text(version)]));
     }
@@ -754,6 +754,7 @@ mod tests {
     screen(&mut v, 50, 6);
     assert_eq!((v.top, v.sub), (1, 1));
     assert!(v.handle_key(KeyCode::Char('h')) && v.handle_key(KeyCode::Esc));
+    assert!(v.handle_key(KeyCode::Left) && !v.handle_key(KeyCode::Char('q')));
   }
 
   #[test]
@@ -821,7 +822,7 @@ mod tests {
     let Body::Text(t) = &v.body else { panic!() };
     assert_eq!(t.colored.len(), 10);
 
-    let keys = [KeyCode::Char('j'), KeyCode::PageDown, KeyCode::Char(' '), KeyCode::Char('k')];
+    let keys = [KeyCode::Char('j'), KeyCode::PageDown, KeyCode::PageDown, KeyCode::Char('k')];
     for k in keys {
       assert!(!v.handle_key(k));
     }
@@ -845,7 +846,7 @@ mod tests {
     // a resize keeps the line on top
     screen(&mut v, 100, 12);
     assert_eq!(v.top, 24_000 - 13);
-    assert!(v.handle_key(KeyCode::Char('q')) && v.handle_key(KeyCode::Esc));
+    assert!(v.handle_key(KeyCode::Esc));
   }
 
   #[test]

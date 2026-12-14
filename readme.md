@@ -31,7 +31,7 @@ Scans PATH (the current folder by default) without leaving its filesystem and li
 
 Each row shows the items inside (a dash for a file), the age, the share of the folder and the size, next to the name. A folder's age is that of the newest change anywhere inside it; on a narrow terminal the age gives way to the name. The top border shows the free disk space and how long the scan took, the bottom one the open folder with its size and item count.
 
-A file opens in a viewer: code colored in the terminal's own colors with long lines wrapped, a binary file as a hex dump, a big file by its first megabyte.
+A file opens in a viewer: code colored in the terminal's own colors with long lines wrapped, a binary file as a hex dump, a big file by its first megabyte. `←` `h` or `Esc` close it.
 
 Sizes are allocated space, as `du` counts it: a hard-linked file counts once, a symlink shows where it points and is not followed. A folder with another filesystem mounted inside is not deleted. On Linux the path is copied through the terminal (OSC 52), over ssh too. On macOS, give the terminal Full Disk Access to read every folder.
 
