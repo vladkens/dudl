@@ -15,7 +15,7 @@ Each fact has one source, which this file points to: what dudl does is `readme.m
 - Start every `.rs` file with the line `// Copyright (c) vladkens | MIT License | https://github.com/vladkens/dudl`, then a `//!` doc whose first sentence says what the file does.
 - Comment only what the code can't say: platform quirks, measured numbers, ordering that matters. Write code that reads like the code around it.
 - Every `unsafe` block has a `// SAFETY:` line.
-- The UI follows vladkens/macmon: rounded boxes, titles and key hints on their borders, `dudl vX` on the right of the top border, ANSI colors only so it follows the terminal theme.
+- The UI follows vladkens/macmon: a screen has a line above and one below with titles and key hints on them and no sides, a window over it a rounded box; `dudl vX` on the right of the top line, ANSI colors only so it follows the terminal theme.
 
 ## Tests
 

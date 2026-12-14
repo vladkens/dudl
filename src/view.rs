@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use ratatui::Frame;
 use ratatui::crossterm::event::KeyCode;
-use ratatui::layout::{Margin, Rect};
+use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, StyledGrapheme};
 use ratatui::widgets::{Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState};
@@ -22,7 +22,7 @@ use syntect::highlighting::{
 };
 use syntect::parsing::{ParseState, ScopeStack, SyntaxSet};
 
-use crate::tui::{BORDER, TEXT, dim, faint, fmt_size, frame, hints, left, right, text, tilde};
+use crate::tui::{BORDER, TEXT, dim, faint, fmt_size, hints, left, right, rule, text, tilde};
 
 /// Bytes read from the start of a file: any source file whole, the start of a big log at once.
 const CAP: usize = 1 << 20;
@@ -257,8 +257,8 @@ impl View {
   pub fn draw(&mut self, f: &mut Frame) {
     let area = f.area();
     let width = usize::from(area.width);
-    let block = frame();
-    let inner = block.inner(area).inner(Margin::new(1, 0));
+    let block = rule();
+    let inner = block.inner(area);
 
     // 16 bytes a hex row as `hexdump -C`, 8 when that doesn't fit
     let per = if inner.width >= 78 { 16 } else { 8 };
@@ -720,13 +720,13 @@ mod tests {
 
   #[test]
   fn wraps_a_long_line() {
-    // 40 columns less the frame, its margins and the gutter `1 │ `
-    let room = 40 - 4 - 4;
+    // 40 columns less the two blank sides and the gutter `1 │ `
+    let room = 40 - 2 - 4;
     for name in ["a.txt", "a.rs"] {
       let src = format!("{}\n{}\n", "a".repeat(room), "b".repeat(room + 1));
       let mut v = View::new(name.into(), src.len() as u64, src.into());
       let all = shown(&screen(&mut v, 40, 6));
-      let want = format!("│ 1 │ {} ││ 2 │ {} ││   │ b ", "a".repeat(room), "b".repeat(room));
+      let want = format!(" 1 │ {}  2 │ {}    │ b ", "a".repeat(room), "b".repeat(room));
       assert!(all.contains(&want) && all.contains("lines 1–2 of 2"), "{name}: {all}");
     }
 
@@ -738,8 +738,8 @@ mod tests {
       let mut v = View::new(name.into(), src.len() as u64, src.into());
       let all = shown(&screen(&mut v, 40, 6));
       let row = format!("{wide} ").repeat(room / 2);
-      let want = format!("│ 1 │ {wide}   x ");
-      let want = [want, format!("│ 2 │ {row} │"), format!("│   │ {wide}  ")];
+      let want = format!(" 1 │ {wide}   x ");
+      let want = [want, format!(" 2 │ {row}    │ {wide}  ")];
       assert!(want.iter().all(|x| all.contains(x)), "{name} {wide}: {all}");
     }
   }
@@ -782,7 +782,7 @@ mod tests {
 
   #[test]
   fn scrolls_through_a_wrapped_line() {
-    // 4 rows of 32 columns: the long line takes 5
+    // 4 rows of 34 columns: the long line takes 5
     let src = format!("short\n{}\nend\n", "x".repeat(32 * 5));
     let mut v = View::new("a.txt".into(), src.len() as u64, src.into());
     let all = shown(&screen(&mut v, 40, 6));
@@ -798,7 +798,7 @@ mod tests {
     // the end at the bottom: the last 3 rows of the long line, then the last line
     assert_eq!(at(&mut v, 'G'), (1, 2));
     let all = shown(&screen(&mut v, 40, 6));
-    assert!(all.contains("│   │ xxx") && all.contains("3 │ end"), "{all}");
+    assert!(all.contains("   │ xxx") && all.contains("3 │ end"), "{all}");
     assert!(!all.contains("short"), "{all}");
     assert_eq!(at(&mut v, 'j'), (1, 2));
     v.scroll(-4);
@@ -826,10 +826,10 @@ mod tests {
     // 8 a row when 16 don't fit, the top row at the same byte
     v.top = 1;
     let all = shown(&screen(&mut v, 60, 6));
-    assert!(all.contains("│ 00000010  00 00 61 62"), "{all}");
+    assert!(all.contains(" 00000010  00 00 61 62"), "{all}");
     v.top = 1;
     let all = shown(&screen(&mut v, 60, 6));
-    assert!(all.contains("│ 00000008  00 00 68 65 6c 6c 6f 00  |..hello.|"), "{all}");
+    assert!(all.contains(" 00000008  00 00 68 65 6c 6c 6f 00  |..hello.|"), "{all}");
 
     // text that is mostly not UTF-8 is binary too, a cut character is not
     assert!(decode(&[0xff; 200]).is_none());
