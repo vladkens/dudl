@@ -50,7 +50,7 @@ const KEYS: &[(&str, &str)] = &[
   ("↑↓ j k", "move"),
   ("PgUp PgDn", "move a page"),
   ("g G", "first, last"),
-  ("→ l Enter", "open a folder"),
+  ("→ l Enter", "open a folder or view a file"),
   ("← h Bksp", "back"),
   ("d", "delete, after a confirmation"),
   ("i", "info panel: owner, permissions, dates"),
