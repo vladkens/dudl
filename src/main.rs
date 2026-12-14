@@ -10,7 +10,10 @@ mod view;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const HELP: &str = "dudl - disk usage, deep look: find what takes space and delete it
+const HELP: &str = concat!(
+  "dudl ",
+  env!("CARGO_PKG_VERSION"),
+  ": see what fills your disk and delete it, in a terminal UI
 
 Usage: dudl [PATH]
 
@@ -31,7 +34,11 @@ the wheel moves the selection.
 
 Options:
   -h, --help     Print help
-  -V, --version  Print version";
+  -V, --version  Print version
+
+Docs: ",
+  env!("CARGO_PKG_REPOSITORY")
+);
 
 fn main() -> ExitCode {
   let path = match parse_args() {
@@ -82,4 +89,18 @@ fn usage(text: &str) -> ExitCode {
 fn fail(text: &str) -> ExitCode {
   eprintln!("dudl: {text}");
   ExitCode::FAILURE
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn help_fits_80_columns() {
+    assert!(HELP.starts_with(&format!("dudl {}: ", env!("CARGO_PKG_VERSION"))));
+    assert!(HELP.ends_with("Docs: https://github.com/vladkens/dudl"));
+    for x in HELP.lines() {
+      assert!(x.chars().count() <= 80, "wider than 80 columns: {x}");
+    }
+  }
 }
