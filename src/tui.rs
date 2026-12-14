@@ -448,10 +448,18 @@ impl App {
       Ok(()) => {
         // less than the entry's size when a hard link to a file in it stays elsewhere
         let (before, parent) = (tree.nodes[0].size, tree.nodes[id].parent);
+        let at = tree.nodes[self.cur].kids.iter().position(|&x| x == id);
         tree.detach(id);
         tree.retime(parent, path.parent().unwrap_or(&path));
         let freed = before.saturating_sub(tree.nodes[0].size);
         self.msg = faint(format!("Deleted {name}, freed {}", fmt_size(freed)));
+
+        // the next entry takes its place, so the list stays where it was; sorted first, as the
+        // bytes of a hard link can move to another entry
+        if let Some(at) = at {
+          self.sort.apply(&mut tree, self.cur);
+          self.select(&tree, at);
+        }
       }
       Err(e) => {
         self.msg = warn(format!("Cannot delete {name}: {e}"));
@@ -1347,6 +1355,38 @@ mod tests {
       a.msg.content,
       format!("Deleted junk/, freed {}", fmt_size(before - tree.nodes[0].size))
     );
+    fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn keeps_the_place_in_the_list_after_a_delete() {
+    let dir = tmp("place");
+    for (name, size) in [("a", 400_000), ("b", 300_000), ("c", 200_000), ("d", 100_000)] {
+      fs::write(dir.join(name), vec![1; size]).unwrap();
+    }
+
+    let mut a = app(&dir);
+    let delete = |a: &mut App, keys: &[KeyCode]| {
+      press(a, keys);
+      assert_eq!(press(a, &[KeyCode::Char('d'), KeyCode::Char('y')]), Action::Delete);
+      let id = a.confirm.take().unwrap();
+      a.delete(id);
+      let names = names(a);
+      (names.clone(), names[a.pos(&a.scan.tree())].clone())
+    };
+
+    // the next entry takes the place of one in the middle, the one above of the last
+    assert_eq!(
+      delete(&mut a, &[KeyCode::Down]),
+      (vec!["a".into(), "c".into(), "d".into()], "c".into())
+    );
+    assert_eq!(delete(&mut a, &[KeyCode::Down]), (vec!["a".into(), "c".into()], "c".into()));
+
+    // the other link of a deleted file gets its bytes and moves up into its place
+    fs::hard_link(dir.join("a"), dir.join("e")).unwrap();
+    let mut a = app(&dir);
+    let (names, sel) = delete(&mut a, &[KeyCode::Home]);
+    assert_eq!((names.len(), sel), (2, names[0].clone()));
     fs::remove_dir_all(&dir).unwrap();
   }
 
