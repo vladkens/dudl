@@ -1,6 +1,6 @@
 # dudl
 
-A terminal UI for macOS and Linux that scans a folder in the background, lists what is inside by size while the scan goes on, and deletes what the person picks after a confirmation. Agents carry out each change end to end by following this file.
+A terminal UI for macOS and Linux that scans a folder in the background, lists what is inside by size while the scan goes on, and deletes what the person picks, or moves it to the Trash, after a confirmation. Agents carry out each change end to end by following this file.
 
 Each fact has one source, which this file points to: what dudl does is `readme.md` and `dudl --help`, dependencies `Cargo.toml`, checks the `Makefile`.
 

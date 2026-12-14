@@ -3,7 +3,7 @@
 //! the scan goes on.
 
 use std::collections::HashMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicUsize;
@@ -37,6 +37,27 @@ pub struct Node {
   pub other_fs: bool,
   /// Bumped by `Tree::clear`, so a listing of the folder started before it is dropped.
   epoch: u32,
+  /// The folder's listing is in: what comes into it later on disk is not in the tree.
+  listed: bool,
+}
+
+impl Node {
+  fn folder(name: OsString, meta: &fs::Metadata) -> Self {
+    Self {
+      name,
+      size: meta.blocks() * 512,
+      items: 0,
+      parent: NONE,
+      kids: vec![],
+      mtime: meta.mtime(),
+      is_dir: true,
+      is_link: false,
+      err: false,
+      other_fs: false,
+      epoch: 0,
+      listed: false,
+    }
+  }
 }
 
 /// All nodes in one arena: ids stay valid while the UI sorts `kids` and the scan adds to them.
@@ -94,8 +115,23 @@ impl Tree {
     }
 
     let x = &mut self.nodes[id];
-    (x.err, x.epoch) = (false, x.epoch.wrapping_add(1));
+    (x.err, x.epoch, x.listed) = (false, x.epoch.wrapping_add(1), false);
     self.relink();
+  }
+
+  /// The entry named `name` in folder `id`.
+  fn kid(&self, id: usize, name: &OsStr) -> Option<usize> {
+    self.nodes[id].kids.iter().copied().find(|&k| self.nodes[k].name == name)
+  }
+
+  /// Moves `id` into folder `to` as `name`, its bytes and items with it.
+  fn reparent(&mut self, id: usize, to: usize, name: OsString) {
+    let (parent, size, items) = (self.nodes[id].parent, self.nodes[id].size, self.nodes[id].items);
+    self.nodes[parent].kids.retain(|&x| x != id);
+    self.add(parent, -(size as i64), -(items as i64 + 1));
+    (self.nodes[id].parent, self.nodes[id].name) = (to, name);
+    self.nodes[to].kids.push(id);
+    self.add(to, size as i64, items as i64 + 1);
   }
 
   /// Finds the newest change of folder `id` at `dir` and of every folder above it again, from
@@ -178,21 +214,7 @@ pub struct Scan {
 impl Scan {
   /// Starts scanning `root` in the background.
   pub fn new(root: &Path) -> io::Result<Arc<Self>> {
-    let meta = fs::symlink_metadata(root)?;
-    let name = root.as_os_str().to_os_string();
-    let node = Node {
-      name,
-      size: meta.blocks() * 512,
-      items: 0,
-      parent: NONE,
-      kids: vec![],
-      mtime: meta.mtime(),
-      is_dir: true,
-      is_link: false,
-      err: false,
-      other_fs: false,
-      epoch: 0,
-    };
+    let node = Node::folder(root.as_os_str().to_os_string(), &fs::symlink_metadata(root)?);
     let tree = Mutex::new(Tree { nodes: vec![node], links: HashMap::new() });
     let scan = Arc::new(Self { tree, pending: AtomicUsize::new(0) });
     scan.spawn(Arc::new(Job::new(root)?), 0, 0, root.to_path_buf());
@@ -206,6 +228,64 @@ impl Scan {
     let job = Arc::new(Job::new(&path)?);
     self.spawn(job, id, tree.nodes[id].epoch, path);
     Ok(())
+  }
+
+  /// Puts entry `id`, moved on disk to `to`, at its new place, so the totals keep it: into a
+  /// listed folder, or with the folder the move made. A folder on the way still to list is listed
+  /// again, as its listing may have read it before the move; out of `root`, it leaves the tree.
+  pub fn moved(self: &Arc<Self>, tree: &mut Tree, root: &Path, id: usize, to: &Path) {
+    let Some((name, dir)) = to.file_name().zip(to.parent()) else { return tree.detach(id) };
+    let Ok(rel) = dir.strip_prefix(root) else { return tree.detach(id) };
+    let (mut at, mut path) = (0, root.to_path_buf());
+    for x in rel.iter().chain([name]) {
+      if !tree.nodes[at].listed {
+        tree.detach(id);
+        _ = self.rescan(tree, at, path);
+        return;
+      }
+
+      let kid = tree.kid(at, x);
+      path.push(x);
+      match kid {
+        // a listing that ran after the move has it already
+        Some(_) if path == to => return tree.detach(id),
+        Some(k) if tree.nodes[k].is_dir && !tree.nodes[k].other_fs => at = k,
+        Some(_) => return tree.detach(id),
+        None if path == to => {}
+        None => {
+          tree.detach(id);
+          return self.add_dir(tree, at, path);
+        }
+      }
+    }
+
+    tree.reparent(id, at, name.to_os_string());
+    tree.retime(at, dir);
+
+    // listings still to come inside a moved folder would look for its old path
+    if tree.nodes[id].is_dir && self.busy() {
+      _ = self.rescan(tree, id, to.to_path_buf());
+    }
+  }
+
+  /// Adds the folder at `path`, made after folder `parent` was listed, and lists it in the
+  /// background.
+  fn add_dir(self: &Arc<Self>, tree: &mut Tree, parent: usize, path: PathBuf) {
+    let (Ok(meta), Ok(job), Some(name)) =
+      (fs::symlink_metadata(&path), Job::new(&path), path.file_name())
+    else {
+      return;
+    };
+
+    let id = tree.nodes.len();
+    let mut node = Node::folder(name.to_os_string(), &meta);
+    node.parent = parent;
+    let (size, mtime) = (node.size, node.mtime);
+    tree.nodes.push(node);
+    tree.nodes[parent].kids.push(id);
+    tree.add(parent, size as i64, 1);
+    tree.touch(parent, mtime);
+    self.spawn(Arc::new(job), id, 0, path);
   }
 
   /// The tree, also after a scan thread panicked: the panic shows, the tree stays usable.
@@ -234,8 +314,9 @@ impl Scan {
     let stale = tree.nodes[id].epoch != epoch || !attached(&tree.nodes, id);
     match listed {
       _ if stale => {}
-      Err(_) => tree.nodes[id].err = true,
+      Err(_) => (tree.nodes[id].err, tree.nodes[id].listed) = (true, true),
       Ok(entries) => {
+        tree.nodes[id].listed = true;
         let (mut size, mut newest, items) = (0, i64::MIN, entries.len() as i64);
         for (mut x, key) in entries {
           let kid = tree.nodes.len();
@@ -313,6 +394,7 @@ impl Job {
         err: false,
         other_fs,
         epoch: 0,
+        listed: false,
       };
       (node, key)
     });
@@ -753,6 +835,90 @@ pub(crate) mod tests {
     assert_eq!(tree.nodes[0].size, size + grown - blocks(&dir.join("a")));
     assert_eq!(find(&tree, b, "two").size, file);
     fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn keeps_a_moved_entry_in_the_totals() {
+    let dir = tmp("moved");
+    fs::create_dir(dir.join("trash")).unwrap();
+    fs::write(dir.join("a"), vec![1; 100_000]).unwrap();
+    fs::create_dir(dir.join("b")).unwrap();
+    fs::write(dir.join("b/c"), vec![1; 100_000]).unwrap();
+    let sc = scan(&dir);
+    let kid = |tree: &Tree, id: usize, name: &str| {
+      tree.nodes[id].kids.iter().copied().find(|&k| tree.nodes[k].name == name).unwrap()
+    };
+
+    let total = || {
+      let tree = sc.tree();
+      (tree.nodes[0].size, tree.nodes[0].items)
+    };
+    let before = total();
+
+    // into a folder in the tree, under its new name
+    fs::rename(dir.join("a"), dir.join("trash/a 2")).unwrap();
+    let mut tree = sc.tree();
+    let (a, trash) = (kid(&tree, 0, "a"), kid(&tree, 0, "trash"));
+    sc.moved(&mut tree, &dir, a, &dir.join("trash/a 2"));
+    assert_eq!(kid(&tree, trash, "a 2"), a);
+    assert_eq!(tree.nodes[trash].size, blocks(&dir.join("trash")) + blocks(&dir.join("trash/a 2")));
+    drop(tree);
+    assert_eq!(total(), before);
+
+    // a listing after the move found it already; a folder still to list is listed again
+    for (name, listed) in [("x", true), ("y", false)] {
+      fs::write(dir.join(name), vec![1; 100_000]).unwrap();
+      _ = sc.rescan(&mut sc.tree(), 0, dir.clone());
+      wait(&sc);
+      let before = total();
+
+      fs::rename(dir.join(name), dir.join("trash").join(name)).unwrap();
+      let mut tree = sc.tree();
+      let (x, trash) = (kid(&tree, 0, name), kid(&tree, 0, "trash"));
+      if listed {
+        _ = sc.rescan(&mut tree, trash, dir.join("trash"));
+        drop(tree);
+        wait(&sc);
+        tree = sc.tree();
+      } else {
+        tree.nodes[trash].listed = false;
+      }
+
+      sc.moved(&mut tree, &dir, x, &dir.join("trash").join(name));
+      drop(tree);
+      wait(&sc);
+      assert_eq!(total(), before, "{name}");
+      fs::remove_file(dir.join("trash").join(name)).unwrap();
+    }
+
+    _ = sc.rescan(&mut sc.tree(), 0, dir.clone());
+    wait(&sc);
+    let (a, b) = {
+      let tree = sc.tree();
+      (kid(&tree, kid(&tree, 0, "trash"), "a 2"), kid(&tree, 0, "b"))
+    };
+
+    let before = total();
+
+    // with the folders the move made, listed in the background
+    fs::create_dir_all(dir.join("new/files")).unwrap();
+    fs::rename(dir.join("b"), dir.join("new/files/b")).unwrap();
+    sc.moved(&mut sc.tree(), &dir, b, &dir.join("new/files/b"));
+    wait(&sc);
+    let made = blocks(&dir.join("new")) + blocks(&dir.join("new/files"));
+    assert_eq!(total(), (before.0 + made, before.1 + 2));
+    let tree = sc.tree();
+    let files = kid(&tree, kid(&tree, 0, "new"), "files");
+    assert_eq!(find(&tree, kid(&tree, files, "b"), "c").size, blocks(&dir.join("new/files/b/c")));
+    drop(tree);
+
+    // out of the tree, it leaves it
+    let out = tmp("moved-out");
+    fs::rename(dir.join("trash/a 2"), out.join("a")).unwrap();
+    sc.moved(&mut sc.tree(), &dir, a, &out.join("a"));
+    assert_eq!(total(), (before.0 + made - blocks(&out.join("a")), before.1 + 1));
+    fs::remove_dir_all(&dir).unwrap();
+    fs::remove_dir_all(&out).unwrap();
   }
 
   #[test]
