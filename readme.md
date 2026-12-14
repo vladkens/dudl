@@ -12,6 +12,10 @@
 
 dudl (disk usage, deep look) lists what fills a folder by size while the scan is still running, so you can open, look into and delete the biggest things at once. It runs on macOS and Linux, servers over ssh too, like ncdu or gdu.
 
+<div align="center">
+  <img src="https://github.com/vladkens/dudl/blob/assets/dudl-v0.1.gif?raw=true" alt="dudl: open folders, view a file, delete, sort" />
+</div>
+
 ```sh
 brew install vladkens/tap/dudl
 dudl        # the current folder, biggest first
